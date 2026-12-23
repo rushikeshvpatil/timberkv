@@ -1,0 +1,20 @@
+# Go binaries & test outputs
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.txt
+
+# Database & WAL/SSTable runtime files (for upcoming milestones)
+*.log
+*.db
+*.sst
+data/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
