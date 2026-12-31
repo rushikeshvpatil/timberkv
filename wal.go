@@ -19,7 +19,6 @@ var ErrCorruptWAL = errors.New("wal: corrupt record checksum")
 // WAL is an append-only binary log that persists writes before they hit the MemTable.
 type WAL struct {
 	file *os.File
-	path string
 }
 
 // OpenWAL opens an existing WAL file or creates a new one for appending and recovery reads.
@@ -33,7 +32,7 @@ func OpenWAL(path string) (*WAL, error) {
 		_ = f.Close()
 		return nil, err
 	}
-	return &WAL{file: f, path: path}, nil
+	return &WAL{file: f}, nil
 }
 
 // Append writes one mutation record to disk and fsyncs it for crash durability.

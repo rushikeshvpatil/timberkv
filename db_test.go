@@ -3,6 +3,7 @@ package timberkv
 import (
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"sync"
@@ -243,6 +244,263 @@ func TestDBConcurrentReadWrite(t *testing.T) {
 			want := fmt.Sprintf("val_%d_%d", w, i)
 			if got, ok := db.Get(key); !ok || got != want {
 				t.Fatalf("key %s: got (%q, %v), want (%q, true)", key, got, ok, want)
+			}
+		}
+	}
+}
+
+func TestDBFlushAndMultiSSTableReads(t *testing.T) {
+	dir := t.TempDir()
+	db, err := OpenDBWithOptions(dir, Options{MemtableLimit: 256})
+	if err != nil {
+		t.Fatalf("OpenDBWithOptions failed: %v", err)
+	}
+
+	const total = 200
+	for i := 0; i < total; i++ {
+		if err := db.Put(fmt.Sprintf("k_%04d", i), fmt.Sprintf("v1_%04d", i)); err != nil {
+			t.Fatalf("Put %d failed: %v", i, err)
+		}
+	}
+	if len(db.sstables) < 5 {
+		t.Fatalf("expected multiple SSTables to be flushed, got %d", len(db.sstables))
+	}
+
+	// Overwrite subset and leave latest mutations inside active MemTable + WAL
+	for i := 0; i < total; i += 4 {
+		if err := db.Put(fmt.Sprintf("k_%04d", i), fmt.Sprintf("v2_%04d", i)); err != nil {
+			t.Fatalf("overwrite %d failed: %v", i, err)
+		}
+	}
+	for i := 0; i < total; i += 10 {
+		if err := db.Delete(fmt.Sprintf("k_%04d", i)); err != nil {
+			t.Fatalf("Delete %d failed: %v", i, err)
+		}
+	}
+
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	// Reopen DB and verify SSTables + WAL combine seamlessly
+	db2, err := OpenDBWithOptions(dir, Options{MemtableLimit: 256})
+	if err != nil {
+		t.Fatalf("reopen failed: %v", err)
+	}
+	defer db2.Close()
+
+	for i := 0; i < total; i++ {
+		k := fmt.Sprintf("k_%04d", i)
+		got, ok := db2.Get(k)
+		if i%10 == 0 {
+			if ok {
+				t.Fatalf("key %s should be deleted, got %q", k, got)
+			}
+			continue
+		}
+		want := fmt.Sprintf("v1_%04d", i)
+		if i%4 == 0 {
+			want = fmt.Sprintf("v2_%04d", i)
+		}
+		if !ok || got != want {
+			t.Fatalf("key %s: got (%q, %v), want (%q, true)", k, got, ok, want)
+		}
+	}
+}
+
+func TestDBTombstoneShadowsOlderSSTables(t *testing.T) {
+	dir := t.TempDir()
+	db, err := OpenDB(dir)
+	if err != nil {
+		t.Fatalf("OpenDB failed: %v", err)
+	}
+
+	if err := db.Put("target", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put("target", "v2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Delete("target"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(db.sstables) != 3 {
+		t.Fatalf("expected 3 SSTables, got %d", len(db.sstables))
+	}
+	if val, ok := db.Get("target"); ok {
+		t.Fatalf("expected tombstone in newest SSTable to hide older values, got %q", val)
+	}
+	_ = db.Close()
+
+	// Reopen and verify delete persists, then re-insert in MemTable
+	db2, err := OpenDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+
+	if val, ok := db2.Get("target"); ok {
+		t.Fatalf("expected target deleted after reopen, got %q", val)
+	}
+	if err := db2.Put("target", "v3"); err != nil {
+		t.Fatal(err)
+	}
+	if val, ok := db2.Get("target"); !ok || val != "v3" {
+		t.Fatalf("expected target=v3 after reinsert, got (%q, %v)", val, ok)
+	}
+}
+
+func TestDBTempFileCleanupOnOpen(t *testing.T) {
+	dir := t.TempDir()
+	tmpLeftover := filepath.Join(dir, "sst_000099.sst.tmp")
+	if err := os.WriteFile(tmpLeftover, []byte("incomplete flush"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := OpenDB(dir)
+	if err != nil {
+		t.Fatalf("OpenDB failed: %v", err)
+	}
+	defer db.Close()
+
+	if _, err := os.Stat(tmpLeftover); !os.IsNotExist(err) {
+		t.Fatalf("expected leftover .sst.tmp to be removed on open")
+	}
+	if db.nextSSTID != 1 {
+		t.Fatalf("expected nextSSTID=1 after ignoring .tmp file, got %d", db.nextSSTID)
+	}
+}
+
+func TestDBRandomizedOracleWithFlushes(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{MemtableLimit: 256}
+
+	db, err := OpenDBWithOptions(dir, opts)
+	if err != nil {
+		t.Fatalf("OpenDBWithOptions failed: %v", err)
+	}
+
+	oracle := make(map[string]string)
+	rng := rand.New(rand.NewPCG(2026, 77))
+
+	const ops = 1200
+	const keySpace = 120
+
+	for step := 0; step < ops; step++ {
+		key := fmt.Sprintf("key_%03d", rng.IntN(keySpace))
+		switch op := rng.IntN(100); {
+		case op < 55:
+			val := fmt.Sprintf("val_%d_%d", step, rng.IntN(10000))
+			if err := db.Put(key, val); err != nil {
+				t.Fatalf("step %d Put failed: %v", step, err)
+			}
+			oracle[key] = val
+		case op < 75:
+			if err := db.Delete(key); err != nil {
+				t.Fatalf("step %d Delete failed: %v", step, err)
+			}
+			delete(oracle, key)
+		default:
+			got, ok := db.Get(key)
+			want, exists := oracle[key]
+			if ok != exists || got != want {
+				t.Fatalf("step %d Get(%s): got (%q, %v), want (%q, %v)", step, key, got, ok, want, exists)
+			}
+		}
+
+		// Periodically restart DB to test mixed SSTable + WAL recovery
+		if step > 0 && step%300 == 0 {
+			if err := db.Close(); err != nil {
+				t.Fatalf("step %d Close failed: %v", step, err)
+			}
+			db, err = OpenDBWithOptions(dir, opts)
+			if err != nil {
+				t.Fatalf("step %d Reopen failed: %v", step, err)
+			}
+		}
+	}
+
+	if len(db.sstables) == 0 {
+		t.Fatalf("expected flushes during oracle test, got 0 SSTables")
+	}
+
+	// Verify every key in keySpace matches oracle
+	for i := 0; i < keySpace; i++ {
+		key := fmt.Sprintf("key_%03d", i)
+		got, ok := db.Get(key)
+		want, exists := oracle[key]
+		if ok != exists || got != want {
+			t.Fatalf("final check %s: got (%q, %v), want (%q, %v)", key, got, ok, want, exists)
+		}
+	}
+	_ = db.Close()
+}
+
+func TestDBConcurrentReadsAndFlushes(t *testing.T) {
+	db, err := OpenDBWithOptions(t.TempDir(), Options{MemtableLimit: 128})
+	if err != nil {
+		t.Fatalf("OpenDBWithOptions failed: %v", err)
+	}
+	defer db.Close()
+
+	const writers = 3
+	const readers = 4
+	const opsPerWriter = 30
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, writers*opsPerWriter)
+
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < opsPerWriter; i++ {
+				k := fmt.Sprintf("cw_%d_%02d", id, i)
+				v := fmt.Sprintf("val_%d_%02d", id, i)
+				if err := db.Put(k, v); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}(w)
+	}
+
+	for r := 0; r < readers; r++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < opsPerWriter*2; i++ {
+				db.Get(fmt.Sprintf("cw_%d_%02d", id%writers, i%opsPerWriter))
+			}
+		}(r)
+	}
+
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Fatalf("concurrent write/flush error: %v", err)
+	}
+	if len(db.sstables) == 0 {
+		t.Fatalf("expected concurrent writes to trigger SSTable flushes")
+	}
+
+	for w := 0; w < writers; w++ {
+		for i := 0; i < opsPerWriter; i++ {
+			k := fmt.Sprintf("cw_%d_%02d", w, i)
+			want := fmt.Sprintf("val_%d_%02d", w, i)
+			if got, ok := db.Get(k); !ok || got != want {
+				t.Fatalf("key %s: got (%q, %v), want (%q, true)", k, got, ok, want)
 			}
 		}
 	}

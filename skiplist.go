@@ -4,7 +4,7 @@ import "math/rand/v2"
 
 const maxlevel = 32
 
-//Number of level decider of a node in skiplist
+// randomLevel chooses a node height in [1, maxlevel] with p = 0.5 per extra level.
 func randomlevel() int {
 	lvl := 1
 	for lvl < maxlevel && (rand.IntN(2) == 1) {
@@ -13,7 +13,7 @@ func randomlevel() int {
 	return lvl
 }
 
-// individual node structure
+// Node represents a single key-value (or tombstone) entry in the SkipList.
 type Node struct {
 	Key       string
 	Value     string
@@ -21,14 +21,14 @@ type Node struct {
 	Next      []*Node
 }
 
-// Skiplist structure containing the head node, current level, and size
+// Skiplist is an in-memory sorted key-value MemTable tracking approximate byte size.
 type Skiplist struct {
 	head  *Node
 	level int
 	size  int
 }
 
-// Creates a new skiplist instance
+// NewSkipList creates an empty SkipList ready for inserts and lookups.
 func NewSkipList() *Skiplist {
 	return &Skiplist{
 		head: &Node{
@@ -39,7 +39,7 @@ func NewSkipList() *Skiplist {
 	}
 }
 
-// Retrieves a node by key from the skiplist
+// Get retrieves the node for key if present (including tombstone entries).
 func (s *Skiplist) Get(key string) (*Node, bool) {
 	curr := s.head
 	for i := s.level - 1; i >= 0; i-- {
@@ -55,8 +55,8 @@ func (s *Skiplist) Get(key string) (*Node, bool) {
 	return nil, false
 }
 
-// Inserts a key-value pair into the skiplist
-func (s *Skiplist) Put(key string, value string, Tombstone bool) {
+// Put inserts or updates a key-value entry in the SkipList.
+func (s *Skiplist) Put(key string, value string, tombstone bool) {
 	curr := s.head
 	updates := make([]*Node, maxlevel)
 	for i := s.level - 1; i >= 0; i-- {
@@ -66,47 +66,45 @@ func (s *Skiplist) Put(key string, value string, Tombstone bool) {
 		updates[i] = curr
 	}
 
-	// If the key already exists, update its value and tombstone status
+	// If the key already exists, update its value and tombstone flag in place.
 	if curr.Next[0] != nil && curr.Next[0].Key == key {
 		s.size += len(value) - len(curr.Next[0].Value)
 		curr.Next[0].Value = value
-		curr.Next[0].Tombstone = Tombstone
+		curr.Next[0].Tombstone = tombstone
 		return
-	} else if curr.Next[0] == nil || curr.Next[0].Key > key {
-		currlevel := randomlevel()
-		if currlevel > s.level {
-			for i := s.level; i < currlevel; i++ {
-				updates[i] = s.head
-			}
-			s.level = currlevel
-		}
-		newNode := &Node{
-			Key:       key,
-			Value:     value,
-			Tombstone: Tombstone,
-			Next:      make([]*Node, currlevel),
-		}
-		// Insert the new node into the skiplist
-		for i := 0; i < currlevel; i++ {
-			newNode.Next[i] = updates[i].Next[i]
-			updates[i].Next[i] = newNode
-		}
-		s.size += len(key) + len(value)
 	}
 
+	currlevel := randomlevel()
+	if currlevel > s.level {
+		for i := s.level; i < currlevel; i++ {
+			updates[i] = s.head
+		}
+		s.level = currlevel
+	}
+	newNode := &Node{
+		Key:       key,
+		Value:     value,
+		Tombstone: tombstone,
+		Next:      make([]*Node, currlevel),
+	}
+	for i := 0; i < currlevel; i++ {
+		newNode.Next[i] = updates[i].Next[i]
+		updates[i].Next[i] = newNode
+	}
+	s.size += len(key) + len(value)
 }
 
-// Deletes a key from the skiplist by marking it as a tombstone
+// Delete marks key as deleted by storing a tombstone entry.
 func (s *Skiplist) Delete(key string) {
 	s.Put(key, "", true)
 }
 
-// Returns the number of entries in the skiplist
+// Size returns the approximate byte size of keys and values stored in the SkipList.
 func (s *Skiplist) Size() int {
 	return s.size
 }
 
-// Lists all entries in the skiplist
+// Entries returns all nodes in ascending key order.
 func (s *Skiplist) Entries() []*Node {
 	var entries []*Node
 	for curr := s.head.Next[0]; curr != nil; curr = curr.Next[0] {

@@ -2,79 +2,208 @@ package timberkv
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
 	"sync"
 )
+
+const defaultMemtableLimit = 4 * 1024 * 1024 // 4 MB
 
 // ErrDBClosed is returned when an operation is attempted on a closed DB.
 var ErrDBClosed = errors.New("timberkv: database is closed")
 
-// DB is the main LSM-tree key-value storage engine.
-type DB struct {
-	mu       sync.RWMutex
-	dir      string
-	memtable *Skiplist
-	wal      *WAL
-	closed   bool
+// Options configures DB thresholds and behavior.
+type Options struct {
+	// MemtableLimit is the byte size at which the MemTable flushes to an SSTable.
+	// Zero or negative values use defaultMemtableLimit (4 MB).
+	MemtableLimit int
 }
 
-// OpenDB opens (or creates) a timberkv database in dir and recovers any uncommitted
-// writes from wal.log into the MemTable.
+// DB is the main LSM-tree key-value storage engine.
+type DB struct {
+	mu            sync.RWMutex
+	dir           string
+	memtable      *Skiplist
+	memtableLimit int
+	wal           *WAL
+	sstables      []*SSTable // ordered oldest -> newest
+	nextSSTID     int
+	closed        bool
+}
+
+// OpenDB opens (or creates) a timberkv database in dir using default options.
 func OpenDB(dir string) (*DB, error) {
+	return OpenDBWithOptions(dir, Options{})
+}
+
+// OpenDBWithOptions opens (or creates) a timberkv database in dir with custom options,
+// loading existing SSTables and replaying any uncommitted WAL records.
+func OpenDBWithOptions(dir string, opts Options) (*DB, error) {
 	if err := os.MkdirAll(dir, 0755); err != nil {
+		return nil, err
+	}
+
+	limit := opts.MemtableLimit
+	if limit <= 0 {
+		limit = defaultMemtableLimit
+	}
+
+	sstables, nextID, err := loadSSTables(dir)
+	if err != nil {
 		return nil, err
 	}
 
 	wal, err := OpenWAL(filepath.Join(dir, "wal.log"))
 	if err != nil {
+		closeSSTables(sstables)
 		return nil, err
 	}
 
 	mem := NewSkipList()
 	if err := wal.Replay(mem); err != nil {
 		_ = wal.Close()
+		closeSSTables(sstables)
 		return nil, err
 	}
 
 	return &DB{
-		dir:      dir,
-		memtable: mem,
-		wal:      wal,
+		dir:           dir,
+		memtable:      mem,
+		memtableLimit: limit,
+		wal:           wal,
+		sstables:      sstables,
+		nextSSTID:     nextID,
 	}, nil
 }
 
-// Put writes a key-value pair to the WAL first for durability, then inserts into the MemTable.
-func (db *DB) Put(key, value string) error {
-	db.mu.Lock()
-	defer db.mu.Unlock()
+func loadSSTables(dir string) ([]*SSTable, int, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, 1, err
+	}
 
-	if db.closed {
-		return ErrDBClosed
+	type sstMeta struct {
+		id   int
+		path string
 	}
-	if err := db.wal.Append(key, value, false); err != nil {
-		return err
+	var metas []sstMeta
+
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		fullPath := filepath.Join(dir, name)
+		// Clean up incomplete .tmp files left behind if a crash interrupted a flush.
+		if strings.HasSuffix(name, ".sst.tmp") {
+			_ = os.Remove(fullPath)
+			continue
+		}
+		if strings.HasPrefix(name, "sst_") && strings.HasSuffix(name, ".sst") {
+			idStr := strings.TrimSuffix(strings.TrimPrefix(name, "sst_"), ".sst")
+			id, err := strconv.Atoi(idStr)
+			if err != nil {
+				continue
+			}
+			metas = append(metas, sstMeta{id: id, path: fullPath})
+		}
 	}
-	db.memtable.Put(key, value, false)
-	return nil
+
+	sort.Slice(metas, func(i, j int) bool {
+		return metas[i].id < metas[j].id
+	})
+
+	sstables := make([]*SSTable, 0, len(metas))
+	maxID := 0
+	for _, m := range metas {
+		sst, err := OpenSSTable(m.path)
+		if err != nil {
+			closeSSTables(sstables)
+			return nil, 1, err
+		}
+		sstables = append(sstables, sst)
+		if m.id > maxID {
+			maxID = m.id
+		}
+	}
+	return sstables, maxID + 1, nil
+}
+
+func closeSSTables(sstables []*SSTable) {
+	for _, sst := range sstables {
+		_ = sst.Close()
+	}
+}
+
+// Put writes a key-value pair to the WAL first for durability, then inserts into the MemTable.
+// If the MemTable reaches MemtableLimit, it flushes to a new SSTable.
+func (db *DB) Put(key, value string) error {
+	return db.applyMutation(key, value, false)
 }
 
 // Delete persists a tombstone record to the WAL and marks the key deleted in the MemTable.
 func (db *DB) Delete(key string) error {
+	return db.applyMutation(key, "", true)
+}
+
+func (db *DB) applyMutation(key, value string, tombstone bool) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
 	if db.closed {
 		return ErrDBClosed
 	}
-	if err := db.wal.Append(key, "", true); err != nil {
+	if err := db.wal.Append(key, value, tombstone); err != nil {
 		return err
 	}
-	db.memtable.Delete(key)
-	return nil
+	db.memtable.Put(key, value, tombstone)
+	return db.maybeFlushLocked()
 }
 
-// Get retrieves the value for key if it exists and is not deleted.
+// Flush forces the current MemTable to disk as an SSTable and resets the WAL.
+func (db *DB) Flush() error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	if db.closed {
+		return ErrDBClosed
+	}
+	return db.flushLocked()
+}
+
+func (db *DB) maybeFlushLocked() error {
+	if db.memtable.Size() < db.memtableLimit {
+		return nil
+	}
+	return db.flushLocked()
+}
+
+func (db *DB) flushLocked() error {
+	entries := db.memtable.Entries()
+	if len(entries) == 0 {
+		return nil
+	}
+
+	id := db.nextSSTID
+	sstPath := filepath.Join(db.dir, fmt.Sprintf("sst_%06d.sst", id))
+	sst, err := WriteSSTable(sstPath, entries)
+	if err != nil {
+		return err
+	}
+
+	db.sstables = append(db.sstables, sst)
+	db.nextSSTID++
+
+	// Reset MemTable and WAL only after the new SSTable is durably synced on disk.
+	db.memtable = NewSkipList()
+	return db.wal.Reset()
+}
+
+// Get retrieves the value for key by checking the MemTable first, then SSTables from newest to oldest.
 func (db *DB) Get(key string) (string, bool) {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
@@ -82,14 +211,29 @@ func (db *DB) Get(key string) (string, bool) {
 	if db.closed {
 		return "", false
 	}
-	node, ok := db.memtable.Get(key)
-	if !ok || node.Tombstone {
-		return "", false
+
+	if node, ok := db.memtable.Get(key); ok {
+		if node.Tombstone {
+			return "", false
+		}
+		return node.Value, true
 	}
-	return node.Value, true
+
+	for i := len(db.sstables) - 1; i >= 0; i-- {
+		node, ok, err := db.sstables[i].Get(key)
+		if err != nil || !ok {
+			continue
+		}
+		if node.Tombstone {
+			return "", false
+		}
+		return node.Value, true
+	}
+
+	return "", false
 }
 
-// Close closes the underlying WAL and marks the database closed.
+// Close closes the underlying WAL and all open SSTable handles.
 func (db *DB) Close() error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -98,5 +242,15 @@ func (db *DB) Close() error {
 		return nil
 	}
 	db.closed = true
-	return db.wal.Close()
+
+	var firstErr error
+	if err := db.wal.Close(); err != nil {
+		firstErr = err
+	}
+	for _, sst := range db.sstables {
+		if err := sst.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
