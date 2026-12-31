@@ -11,7 +11,10 @@ import (
 	"sync"
 )
 
-const defaultMemtableLimit = 4 * 1024 * 1024 // 4 MB
+const (
+	defaultMemtableLimit       = 4 * 1024 * 1024 // 4 MB
+	defaultCompactionThreshold = 4               // compact when SSTable count reaches 4
+)
 
 // ErrDBClosed is returned when an operation is attempted on a closed DB.
 var ErrDBClosed = errors.New("timberkv: database is closed")
@@ -21,18 +24,27 @@ type Options struct {
 	// MemtableLimit is the byte size at which the MemTable flushes to an SSTable.
 	// Zero or negative values use defaultMemtableLimit (4 MB).
 	MemtableLimit int
+
+	// CompactionThreshold triggers background compaction when SSTable count reaches this value.
+	// Zero uses defaultCompactionThreshold (4); negative disables automatic compaction.
+	CompactionThreshold int
 }
 
 // DB is the main LSM-tree key-value storage engine.
 type DB struct {
-	mu            sync.RWMutex
-	dir           string
-	memtable      *Skiplist
-	memtableLimit int
-	wal           *WAL
-	sstables      []*SSTable // ordered oldest -> newest
-	nextSSTID     int
-	closed        bool
+	compactMu           sync.Mutex // always acquire before mu when both are needed
+	mu                  sync.RWMutex
+	dir                 string
+	memtable            *Skiplist
+	memtableLimit       int
+	compactionThreshold int
+	wal                 *WAL
+	sstables            []*SSTable // ordered oldest -> newest
+	nextSSTID           int
+	compactCh           chan struct{}
+	stopCompact         chan struct{}
+	compactDone         chan struct{}
+	closed              bool
 }
 
 // OpenDB opens (or creates) a timberkv database in dir using default options.
@@ -41,7 +53,7 @@ func OpenDB(dir string) (*DB, error) {
 }
 
 // OpenDBWithOptions opens (or creates) a timberkv database in dir with custom options,
-// loading existing SSTables and replaying any uncommitted WAL records.
+// recovering interrupted compactions, loading SSTables, and replaying WAL records.
 func OpenDBWithOptions(dir string, opts Options) (*DB, error) {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, err
@@ -50,6 +62,15 @@ func OpenDBWithOptions(dir string, opts Options) (*DB, error) {
 	limit := opts.MemtableLimit
 	if limit <= 0 {
 		limit = defaultMemtableLimit
+	}
+
+	compactThresh := opts.CompactionThreshold
+	if compactThresh == 0 {
+		compactThresh = defaultCompactionThreshold
+	}
+
+	if err := recoverCompaction(dir); err != nil {
+		return nil, err
 	}
 
 	sstables, nextID, err := loadSSTables(dir)
@@ -70,14 +91,20 @@ func OpenDBWithOptions(dir string, opts Options) (*DB, error) {
 		return nil, err
 	}
 
-	return &DB{
-		dir:           dir,
-		memtable:      mem,
-		memtableLimit: limit,
-		wal:           wal,
-		sstables:      sstables,
-		nextSSTID:     nextID,
-	}, nil
+	db := &DB{
+		dir:                 dir,
+		memtable:            mem,
+		memtableLimit:       limit,
+		compactionThreshold: compactThresh,
+		wal:                 wal,
+		sstables:            sstables,
+		nextSSTID:           nextID,
+		compactCh:           make(chan struct{}, 1),
+		stopCompact:         make(chan struct{}),
+		compactDone:         make(chan struct{}),
+	}
+	go db.compactorLoop()
+	return db, nil
 }
 
 func loadSSTables(dir string) ([]*SSTable, int, error) {
@@ -98,8 +125,10 @@ func loadSSTables(dir string) ([]*SSTable, int, error) {
 		}
 		name := entry.Name()
 		fullPath := filepath.Join(dir, name)
-		// Clean up incomplete .tmp files left behind if a crash interrupted a flush.
-		if strings.HasSuffix(name, ".sst.tmp") {
+		// Clean up incomplete temp files from interrupted flushes or uncommitted compactions.
+		if strings.HasSuffix(name, ".sst.tmp") ||
+			strings.HasSuffix(name, ".sst.compact") ||
+			name == compactCommitFile+".tmp" {
 			_ = os.Remove(fullPath)
 			continue
 		}
@@ -120,7 +149,7 @@ func loadSSTables(dir string) ([]*SSTable, int, error) {
 	sstables := make([]*SSTable, 0, len(metas))
 	maxID := 0
 	for _, m := range metas {
-		sst, err := OpenSSTable(m.path)
+		sst, err := OpenSSTable(m.path, m.id)
 		if err != nil {
 			closeSSTables(sstables)
 			return nil, 1, err
@@ -190,7 +219,7 @@ func (db *DB) flushLocked() error {
 
 	id := db.nextSSTID
 	sstPath := filepath.Join(db.dir, fmt.Sprintf("sst_%06d.sst", id))
-	sst, err := WriteSSTable(sstPath, entries)
+	sst, err := WriteSSTable(sstPath, id, entries)
 	if err != nil {
 		return err
 	}
@@ -200,7 +229,17 @@ func (db *DB) flushLocked() error {
 
 	// Reset MemTable and WAL only after the new SSTable is durably synced on disk.
 	db.memtable = NewSkipList()
-	return db.wal.Reset()
+	if err := db.wal.Reset(); err != nil {
+		return err
+	}
+
+	if db.compactionThreshold > 0 && len(db.sstables) >= db.compactionThreshold {
+		select {
+		case db.compactCh <- struct{}{}:
+		default:
+		}
+	}
+	return nil
 }
 
 // Get retrieves the value for key by checking the MemTable first, then SSTables from newest to oldest.
@@ -233,15 +272,25 @@ func (db *DB) Get(key string) (string, bool) {
 	return "", false
 }
 
-// Close closes the underlying WAL and all open SSTable handles.
+// Close stops background compaction, waits for in-flight merges, and closes WAL and SSTable handles.
 func (db *DB) Close() error {
 	db.mu.Lock()
-	defer db.mu.Unlock()
-
 	if db.closed {
+		db.mu.Unlock()
 		return nil
 	}
 	db.closed = true
+	close(db.stopCompact)
+	db.mu.Unlock()
+
+	// Wait for background compactor outside db.mu so in-flight Compact() cannot deadlock.
+	<-db.compactDone
+
+	db.compactMu.Lock()
+	defer db.compactMu.Unlock()
+
+	db.mu.Lock()
+	defer db.mu.Unlock()
 
 	var firstErr error
 	if err := db.wal.Close(); err != nil {

@@ -29,6 +29,8 @@ type sstIndexEntry struct {
 
 // SSTable represents an immutable, sorted on-disk table with a Bloom filter and sparse index.
 type SSTable struct {
+	id         int
+	path       string
 	file       *os.File
 	bloom      *BloomFilter
 	index      []sstIndexEntry
@@ -40,7 +42,7 @@ type SSTable struct {
 
 // WriteSSTable writes strictly sorted entries atomically to path (via a .tmp file + rename)
 // and returns the opened SSTable ready for reads.
-func WriteSSTable(path string, entries []*Node) (*SSTable, error) {
+func WriteSSTable(path string, id int, entries []*Node) (*SSTable, error) {
 	if len(entries) == 0 {
 		return nil, errors.New("sstable: cannot write empty table")
 	}
@@ -173,11 +175,11 @@ func WriteSSTable(path string, entries []*Node) (*SSTable, error) {
 		return nil, err
 	}
 
-	return OpenSSTable(path)
+	return OpenSSTable(path, id)
 }
 
 // OpenSSTable opens an existing SSTable file and loads its Bloom filter and sparse index into memory.
-func OpenSSTable(path string) (*SSTable, error) {
+func OpenSSTable(path string, id int) (*SSTable, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -241,6 +243,8 @@ func OpenSSTable(path string) (*SSTable, error) {
 	}
 
 	return &SSTable{
+		id:         id,
+		path:       path,
 		file:       f,
 		bloom:      bloom,
 		index:      sparse,
@@ -343,21 +347,46 @@ func (s *SSTable) Get(key string) (*Node, bool, error) {
 	return nil, false, nil
 }
 
+// SSTableIterator streams entries sequentially from the SSTable data section.
+type SSTableIterator struct {
+	br        *bufio.Reader
+	remaining int64
+}
+
+// NewIterator creates a forward sequential iterator over all entries in this SSTable.
+func (s *SSTable) NewIterator() *SSTableIterator {
+	sr := io.NewSectionReader(s.file, 0, s.dataEnd)
+	return &SSTableIterator{
+		br:        bufio.NewReaderSize(sr, 32*1024),
+		remaining: s.dataEnd,
+	}
+}
+
+// Next returns the next sorted entry, or io.EOF when the data section ends.
+func (it *SSTableIterator) Next() (*Node, error) {
+	if it.remaining <= 0 {
+		return nil, io.EOF
+	}
+	node, err := decodeSSTEntry(it.br, it.remaining)
+	if err != nil {
+		return nil, err
+	}
+	it.remaining -= 9 + int64(len(node.Key)) + int64(len(node.Value))
+	return node, nil
+}
+
 // Entries reads and returns all sorted entries stored in this SSTable.
 func (s *SSTable) Entries() ([]*Node, error) {
-	sr := io.NewSectionReader(s.file, 0, s.dataEnd)
-	br := bufio.NewReader(sr)
+	it := s.NewIterator()
 	entries := make([]*Node, 0, s.entryCount)
-	var readBytes int64
 	for {
-		node, err := decodeSSTEntry(br, s.dataEnd-readBytes)
+		node, err := it.Next()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
 			return nil, err
 		}
-		readBytes += 9 + int64(len(node.Key)) + int64(len(node.Value))
 		entries = append(entries, node)
 	}
 	return entries, nil

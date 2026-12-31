@@ -30,7 +30,7 @@ func TestSSTableWriteReadAndSparseBoundaries(t *testing.T) {
 		}
 	}
 
-	sst, err := WriteSSTable(path, entries)
+	sst, err := WriteSSTable(path, 1, entries)
 	if err != nil {
 		t.Fatalf("WriteSSTable failed: %v", err)
 	}
@@ -86,12 +86,12 @@ func TestSSTableReopenAndCorruption(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "sst_000002.sst")
 
-	if _, err := WriteSSTable(path, nil); err == nil {
+	if _, err := WriteSSTable(path, 2, nil); err == nil {
 		t.Fatalf("expected WriteSSTable(nil) to fail")
 	}
 
 	// Unsorted entries must be rejected
-	if _, err := WriteSSTable(path, []*Node{{Key: "b"}, {Key: "a"}}); err == nil {
+	if _, err := WriteSSTable(path, 2, []*Node{{Key: "b"}, {Key: "a"}}); err == nil {
 		t.Fatalf("expected WriteSSTable with unsorted keys to fail")
 	}
 
@@ -99,7 +99,7 @@ func TestSSTableReopenAndCorruption(t *testing.T) {
 		{Key: "alpha", Value: "1"},
 		{Key: "omega", Value: "2"},
 	}
-	sst, err := WriteSSTable(path, entries)
+	sst, err := WriteSSTable(path, 2, entries)
 	if err != nil {
 		t.Fatalf("WriteSSTable failed: %v", err)
 	}
@@ -107,7 +107,7 @@ func TestSSTableReopenAndCorruption(t *testing.T) {
 		t.Fatalf("Close failed: %v", err)
 	}
 
-	reopened, err := OpenSSTable(path)
+	reopened, err := OpenSSTable(path, 2)
 	if err != nil {
 		t.Fatalf("OpenSSTable failed: %v", err)
 	}
@@ -125,7 +125,7 @@ func TestSSTableReopenAndCorruption(t *testing.T) {
 	if err := os.WriteFile(path, raw, 0644); err != nil {
 		t.Fatalf("WriteFile failed: %v", err)
 	}
-	if _, err := OpenSSTable(path); !errors.Is(err, ErrCorruptSSTable) {
+	if _, err := OpenSSTable(path, 2); !errors.Is(err, ErrCorruptSSTable) {
 		t.Fatalf("expected ErrCorruptSSTable for bad magic, got %v", err)
 	}
 
@@ -134,7 +134,7 @@ func TestSSTableReopenAndCorruption(t *testing.T) {
 	if err := os.WriteFile(shortPath, []byte("tiny"), 0644); err != nil {
 		t.Fatalf("WriteFile failed: %v", err)
 	}
-	if _, err := OpenSSTable(shortPath); !errors.Is(err, ErrCorruptSSTable) {
+	if _, err := OpenSSTable(shortPath, 3); !errors.Is(err, ErrCorruptSSTable) {
 		t.Fatalf("expected ErrCorruptSSTable for tiny file, got %v", err)
 	}
 }
@@ -151,7 +151,7 @@ func TestSSTableConcurrentReads(t *testing.T) {
 			Value: fmt.Sprintf("val_%04d", i),
 		}
 	}
-	sst, err := WriteSSTable(path, entries)
+	sst, err := WriteSSTable(path, 3, entries)
 	if err != nil {
 		t.Fatalf("WriteSSTable failed: %v", err)
 	}
@@ -194,7 +194,7 @@ func TestSSTableBloomSkipsDiskRead(t *testing.T) {
 		}
 	}
 
-	sst, err := WriteSSTable(path, entries)
+	sst, err := WriteSSTable(path, 4, entries)
 	if err != nil {
 		t.Fatalf("WriteSSTable failed: %v", err)
 	}

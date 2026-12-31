@@ -251,7 +251,7 @@ func TestDBConcurrentReadWrite(t *testing.T) {
 
 func TestDBFlushAndMultiSSTableReads(t *testing.T) {
 	dir := t.TempDir()
-	db, err := OpenDBWithOptions(dir, Options{MemtableLimit: 256})
+	db, err := OpenDBWithOptions(dir, Options{MemtableLimit: 256, CompactionThreshold: -1})
 	if err != nil {
 		t.Fatalf("OpenDBWithOptions failed: %v", err)
 	}
