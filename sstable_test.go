@@ -180,3 +180,51 @@ func TestSSTableConcurrentReads(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSSTableBloomSkipsDiskRead(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sst_bloom.sst")
+
+	const n = 200
+	entries := make([]*Node, n)
+	for i := 0; i < n; i++ {
+		entries[i] = &Node{
+			Key:   fmt.Sprintf("k_%04d", i*2),
+			Value: fmt.Sprintf("v_%04d", i),
+		}
+	}
+
+	sst, err := WriteSSTable(path, entries)
+	if err != nil {
+		t.Fatalf("WriteSSTable failed: %v", err)
+	}
+
+	// Find a key strictly inside [minKey, maxKey] that the Bloom filter rejects.
+	var bloomRejected string
+	for i := 0; i < n; i++ {
+		cand := fmt.Sprintf("k_%04d", i*2+1)
+		if cand > sst.minKey && cand < sst.maxKey && !sst.bloom.MayContain(cand) {
+			bloomRejected = cand
+			break
+		}
+	}
+	if bloomRejected == "" {
+		_ = sst.Close()
+		t.Fatalf("expected at least one absent key inside range to be rejected by Bloom filter")
+	}
+
+	// Close the underlying file handle: if Get touches disk, ReadAt returns an error.
+	if err := sst.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	if node, ok, err := sst.Get(bloomRejected); err != nil || ok || node != nil {
+		t.Fatalf("expected Bloom-rejected key %q to skip disk cleanly, got (%+v, ok=%v, err=%v)",
+			bloomRejected, node, ok, err)
+	}
+
+	// Confirm a real present key would indeed hit disk (returning closed-file error).
+	if _, _, err := sst.Get("k_0000"); err == nil {
+		t.Fatalf("expected present key lookup on closed SSTable to fail on disk read")
+	}
+}

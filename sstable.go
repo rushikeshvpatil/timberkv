@@ -12,10 +12,10 @@ import (
 )
 
 const (
-	// sstMagic identifies valid timberkv SSTable files ("TMBR").
-	sstMagic uint32 = 0x544D4252
-	// sstFooterSize is [8B indexOffset][4B entryCount][4B magic].
-	sstFooterSize = 16
+	// sstMagic identifies valid timberkv v2 SSTables (with Bloom filter section).
+	sstMagic uint32 = 0x544D4253
+	// sstFooterSize is [8B filterOffset][8B indexOffset][4B entryCount][4B magic].
+	sstFooterSize = 24
 	// sstSparseInterval indexes every 16th sorted entry for binary-search block jumps.
 	sstSparseInterval = 16
 )
@@ -27,14 +27,15 @@ type sstIndexEntry struct {
 	Offset int64
 }
 
-// SSTable represents an immutable, sorted on-disk table with an in-memory sparse index.
+// SSTable represents an immutable, sorted on-disk table with a Bloom filter and sparse index.
 type SSTable struct {
-	file        *os.File
-	index       []sstIndexEntry
-	indexOffset int64
-	entryCount  int
-	minKey      string
-	maxKey      string
+	file       *os.File
+	bloom      *BloomFilter
+	index      []sstIndexEntry
+	dataEnd    int64
+	entryCount int
+	minKey     string
+	maxKey     string
 }
 
 // WriteSSTable writes strictly sorted entries atomically to path (via a .tmp file + rename)
@@ -62,13 +63,15 @@ func WriteSSTable(path string, entries []*Node) (*SSTable, error) {
 	bw := bufio.NewWriterSize(f, 64*1024)
 	var offset int64
 	sparse := make([]sstIndexEntry, 0, (len(entries)+sstSparseInterval-1)/sstSparseInterval)
+	bloom := NewBloomFilter(len(entries), defaultBloomFPRate)
 
-	// 1. Write sorted data entries and record sparse index offsets every N keys.
+	// 1. Write sorted data entries while building the sparse index and Bloom filter.
 	var hdr [9]byte // [4B KeyLen][4B ValLen][1B Tombstone]
 	for i, e := range entries {
 		if i%sstSparseInterval == 0 {
 			sparse = append(sparse, sstIndexEntry{Key: e.Key, Offset: offset})
 		}
+		bloom.Add(e.Key)
 
 		binary.LittleEndian.PutUint32(hdr[0:4], uint32(len(e.Key)))
 		binary.LittleEndian.PutUint32(hdr[4:8], uint32(len(e.Value)))
@@ -94,9 +97,17 @@ func WriteSSTable(path string, entries []*Node) (*SSTable, error) {
 		offset += int64(len(hdr)) + int64(len(e.Key)) + int64(len(e.Value))
 	}
 
-	indexOffset := offset
+	filterOffset := offset
 
-	// 2. Write sparse index section: [4B count][entries...][4B maxKeyLen][maxKey].
+	// 2. Write Bloom filter section.
+	bloomBytes := bloom.Encode()
+	if _, err := bw.Write(bloomBytes); err != nil {
+		cleanupTmp()
+		return nil, err
+	}
+	indexOffset := filterOffset + int64(len(bloomBytes))
+
+	// 3. Write sparse index section: [4B count][entries...][4B maxKeyLen][maxKey].
 	var u32 [4]byte
 	binary.LittleEndian.PutUint32(u32[:], uint32(len(sparse)))
 	if _, err := bw.Write(u32[:]); err != nil {
@@ -133,11 +144,12 @@ func WriteSSTable(path string, entries []*Node) (*SSTable, error) {
 		return nil, err
 	}
 
-	// 3. Write fixed 16-byte footer.
+	// 4. Write fixed 24-byte footer.
 	var footer [sstFooterSize]byte
-	binary.LittleEndian.PutUint64(footer[0:8], uint64(indexOffset))
-	binary.LittleEndian.PutUint32(footer[8:12], uint32(len(entries)))
-	binary.LittleEndian.PutUint32(footer[12:16], sstMagic)
+	binary.LittleEndian.PutUint64(footer[0:8], uint64(filterOffset))
+	binary.LittleEndian.PutUint64(footer[8:16], uint64(indexOffset))
+	binary.LittleEndian.PutUint32(footer[16:20], uint32(len(entries)))
+	binary.LittleEndian.PutUint32(footer[20:24], sstMagic)
 	if _, err := bw.Write(footer[:]); err != nil {
 		cleanupTmp()
 		return nil, err
@@ -164,7 +176,7 @@ func WriteSSTable(path string, entries []*Node) (*SSTable, error) {
 	return OpenSSTable(path)
 }
 
-// OpenSSTable opens an existing SSTable file and loads its footer and sparse index into memory.
+// OpenSSTable opens an existing SSTable file and loads its Bloom filter and sparse index into memory.
 func OpenSSTable(path string) (*SSTable, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -189,13 +201,27 @@ func OpenSSTable(path string) (*SSTable, error) {
 		return nil, err
 	}
 
-	indexOffset := int64(binary.LittleEndian.Uint64(footer[0:8]))
-	entryCount := int(binary.LittleEndian.Uint32(footer[8:12]))
-	magic := binary.LittleEndian.Uint32(footer[12:16])
+	filterOffset := int64(binary.LittleEndian.Uint64(footer[0:8]))
+	indexOffset := int64(binary.LittleEndian.Uint64(footer[8:16]))
+	entryCount := int(binary.LittleEndian.Uint32(footer[16:20]))
+	magic := binary.LittleEndian.Uint32(footer[20:24])
 
-	if magic != sstMagic || entryCount <= 0 || indexOffset < 0 || indexOffset > fileSize-sstFooterSize {
+	if magic != sstMagic || entryCount <= 0 ||
+		filterOffset <= 0 || indexOffset <= filterOffset ||
+		indexOffset > fileSize-sstFooterSize {
 		closeOnErr()
 		return nil, fmt.Errorf("%w: bad footer metadata", ErrCorruptSSTable)
+	}
+
+	filterBuf := make([]byte, indexOffset-filterOffset)
+	if _, err := f.ReadAt(filterBuf, filterOffset); err != nil {
+		closeOnErr()
+		return nil, err
+	}
+	bloom, err := DecodeBloomFilter(filterBuf)
+	if err != nil {
+		closeOnErr()
+		return nil, fmt.Errorf("%w: %v", ErrCorruptSSTable, err)
 	}
 
 	indexLen := fileSize - sstFooterSize - indexOffset
@@ -215,12 +241,13 @@ func OpenSSTable(path string) (*SSTable, error) {
 	}
 
 	return &SSTable{
-		file:        f,
-		index:       sparse,
-		indexOffset: indexOffset,
-		entryCount:  entryCount,
-		minKey:      sparse[0].Key,
-		maxKey:      maxKey,
+		file:       f,
+		bloom:      bloom,
+		index:      sparse,
+		dataEnd:    filterOffset,
+		entryCount: entryCount,
+		minKey:     sparse[0].Key,
+		maxKey:     maxKey,
 	}, nil
 }
 
@@ -272,10 +299,13 @@ func decodeSparseIndex(buf []byte) ([]sstIndexEntry, string, error) {
 	return sparse, string(maxBuf), nil
 }
 
-// Get binary-searches the sparse index and reads only the target block via ReadAt,
-// making concurrent reads safe without external cursor locks.
+// Get checks the key range and Bloom filter in memory first, then binary-searches
+// the sparse index and reads only the target block via ReadAt.
 func (s *SSTable) Get(key string) (*Node, bool, error) {
 	if s.entryCount == 0 || len(s.index) == 0 || key < s.minKey || key > s.maxKey {
+		return nil, false, nil
+	}
+	if !s.bloom.MayContain(key) {
 		return nil, false, nil
 	}
 
@@ -287,7 +317,7 @@ func (s *SSTable) Get(key string) (*Node, bool, error) {
 	}
 
 	startOffset := s.index[pos].Offset
-	endOffset := s.indexOffset
+	endOffset := s.dataEnd
 	if pos+1 < len(s.index) {
 		endOffset = s.index[pos+1].Offset
 	}
@@ -315,12 +345,12 @@ func (s *SSTable) Get(key string) (*Node, bool, error) {
 
 // Entries reads and returns all sorted entries stored in this SSTable.
 func (s *SSTable) Entries() ([]*Node, error) {
-	sr := io.NewSectionReader(s.file, 0, s.indexOffset)
+	sr := io.NewSectionReader(s.file, 0, s.dataEnd)
 	br := bufio.NewReader(sr)
 	entries := make([]*Node, 0, s.entryCount)
 	var readBytes int64
 	for {
-		node, err := decodeSSTEntry(br, s.indexOffset-readBytes)
+		node, err := decodeSSTEntry(br, s.dataEnd-readBytes)
 		if errors.Is(err, io.EOF) {
 			break
 		}
