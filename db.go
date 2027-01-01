@@ -28,6 +28,10 @@ type Options struct {
 	// CompactionThreshold triggers background compaction when SSTable count reaches this value.
 	// Zero uses defaultCompactionThreshold (4); negative disables automatic compaction.
 	CompactionThreshold int
+
+	// DisableSync skips per-write fsync on the WAL (writes go to OS page cache).
+	// Increases throughput significantly at the cost of potential tail loss on power failure.
+	DisableSync bool
 }
 
 // DB is the main LSM-tree key-value storage engine.
@@ -78,7 +82,7 @@ func OpenDBWithOptions(dir string, opts Options) (*DB, error) {
 		return nil, err
 	}
 
-	wal, err := OpenWAL(filepath.Join(dir, "wal.log"))
+	wal, err := OpenWALWithSync(filepath.Join(dir, "wal.log"), !opts.DisableSync)
 	if err != nil {
 		closeSSTables(sstables)
 		return nil, err

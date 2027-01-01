@@ -19,10 +19,16 @@ var ErrCorruptWAL = errors.New("wal: corrupt record checksum")
 // WAL is an append-only binary log that persists writes before they hit the MemTable.
 type WAL struct {
 	file *os.File
+	sync bool
 }
 
-// OpenWAL opens an existing WAL file or creates a new one for appending and recovery reads.
+// OpenWAL opens an existing WAL file or creates a new one with fsync enabled on every write.
 func OpenWAL(path string) (*WAL, error) {
+	return OpenWALWithSync(path, true)
+}
+
+// OpenWALWithSync opens or creates a WAL file, optionally skipping per-write fsync when syncWrites is false.
+func OpenWALWithSync(path string, syncWrites bool) (*WAL, error) {
 	// Open without O_APPEND so Truncate succeeds on Windows; position cursor at EOF for writes.
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0644)
 	if err != nil {
@@ -32,10 +38,10 @@ func OpenWAL(path string) (*WAL, error) {
 		_ = f.Close()
 		return nil, err
 	}
-	return &WAL{file: f}, nil
+	return &WAL{file: f, sync: syncWrites}, nil
 }
 
-// Append writes one mutation record to disk and fsyncs it for crash durability.
+// Append writes one mutation record to disk and fsyncs it when sync is enabled.
 func (w *WAL) Append(key, value string, tombstone bool) error {
 	keyLen := len(key)
 	valLen := len(value)
@@ -56,7 +62,10 @@ func (w *WAL) Append(key, value string, tombstone bool) error {
 	if _, err := w.file.Write(buf); err != nil {
 		return err
 	}
-	return w.file.Sync()
+	if w.sync {
+		return w.file.Sync()
+	}
+	return nil
 }
 
 // Replay reads all valid records from the start of the WAL into sl.

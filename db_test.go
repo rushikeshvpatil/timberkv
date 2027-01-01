@@ -505,3 +505,27 @@ func TestDBConcurrentReadsAndFlushes(t *testing.T) {
 		}
 	}
 }
+
+func TestDBDisableSyncPersistsAcrossReopen(t *testing.T) {
+	dir := t.TempDir()
+	db, err := OpenDBWithOptions(dir, Options{DisableSync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put("fast", "val"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db2, err := OpenDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+
+	if v, ok := db2.Get("fast"); !ok || v != "val" {
+		t.Fatalf("expected fast=val after reopen, got (%q, %v)", v, ok)
+	}
+}
