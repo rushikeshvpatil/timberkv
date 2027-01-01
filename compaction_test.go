@@ -1,6 +1,7 @@
 package timberkv
 
 import (
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -403,5 +404,47 @@ func TestCompactionConcurrentReadsWritesFlushes(t *testing.T) {
 		if ok != exists || got != want {
 			t.Fatalf("key %s: got (%q, %v), want (%q, %v)", k, got, ok, want, exists)
 		}
+	}
+}
+
+func TestCompactionRejectsCorruptDataBlock(t *testing.T) {
+	dir := t.TempDir()
+	db, err := OpenDBWithOptions(dir, Options{CompactionThreshold: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put("alpha", "clean_payload_one"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put("beta", "clean_payload_two"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	// Flip 1 byte inside sst_000001.sst's Value payload ("clean_payload_one") so OpenDB still opens.
+	sst1Path := filepath.Join(dir, "sst_000001.sst")
+	raw, err := os.ReadFile(sst1Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw[9+len("alpha")+2] ^= 0x01
+	if err := os.WriteFile(sst1Path, raw, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	db2, err := OpenDBWithOptions(dir, Options{CompactionThreshold: -1})
+	if err != nil {
+		t.Fatalf("reopen failed: %v", err)
+	}
+	defer db2.Close()
+
+	if err := db2.Compact(); !errors.Is(err, ErrCorruptSSTable) {
+		t.Fatalf("expected ErrCorruptSSTable from Compact on corrupt data block, got %v", err)
 	}
 }

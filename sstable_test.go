@@ -228,3 +228,144 @@ func TestSSTableBloomSkipsDiskRead(t *testing.T) {
 		t.Fatalf("expected present key lookup on closed SSTable to fail on disk read")
 	}
 }
+
+func TestSSTableChecksumsFlipOneBytePerSection(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sst_crc.sst")
+
+	const n = 40 // spans 3 sparse blocks (0..15, 16..31, 32..39)
+	entries := make([]*Node, n)
+	for i := 0; i < n; i++ {
+		entries[i] = &Node{
+			Key:   fmt.Sprintf("k_%04d", i),
+			Value: fmt.Sprintf("value_payload_%04d", i),
+		}
+	}
+
+	sst, err := WriteSSTable(path, 10, entries)
+	if err != nil {
+		t.Fatalf("WriteSSTable failed: %v", err)
+	}
+
+	// Capture section boundaries before closing.
+	dataEnd := sst.dataEnd
+	block1Off := sst.index[1].Offset
+	_ = sst.Close()
+
+	orig, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	copyAndFlip := func(name string, offset int64) string {
+		p := filepath.Join(dir, name+".sst")
+		buf := append([]byte(nil), orig...)
+		buf[offset] ^= 0x01
+		if err := os.WriteFile(p, buf, 0644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	t.Run("flip byte in data block 0 payload breaks Get and Entries", func(t *testing.T) {
+		// Byte 9 + len("k_0000") + 2 is strictly inside entry 0's Value string (not lengths).
+		p := copyAndFlip("corrupt_block0", 9+6+2)
+		s, err := OpenSSTable(p, 10)
+		if err != nil {
+			t.Fatalf("OpenSSTable should still open when only data block 0 is corrupt: %v", err)
+		}
+		defer s.Close()
+
+		if _, _, err := s.Get("k_0000"); !errors.Is(err, ErrCorruptSSTable) {
+			t.Fatalf("expected ErrCorruptSSTable from Get on block 0, got %v", err)
+		}
+		// Block 1 must still read cleanly if only block 0 is corrupted.
+		if node, ok, err := s.Get("k_0016"); err != nil || !ok || node.Value != "value_payload_0016" {
+			t.Fatalf("expected unaffected block 1 to succeed, got (%+v, %v, %v)", node, ok, err)
+		}
+		if _, err := s.Entries(); !errors.Is(err, ErrCorruptSSTable) {
+			t.Fatalf("expected ErrCorruptSSTable from Entries/iterator, got %v", err)
+		}
+	})
+
+	t.Run("flip byte in data block 1 payload breaks Get", func(t *testing.T) {
+		p := copyAndFlip("corrupt_block1", block1Off+9+6+2)
+		s, err := OpenSSTable(p, 10)
+		if err != nil {
+			t.Fatalf("OpenSSTable failed: %v", err)
+		}
+		defer s.Close()
+
+		if _, _, err := s.Get("k_0016"); !errors.Is(err, ErrCorruptSSTable) {
+			t.Fatalf("expected ErrCorruptSSTable from Get on block 1, got %v", err)
+		}
+	})
+
+	t.Run("flip byte in bloom filter bitset breaks OpenSSTable", func(t *testing.T) {
+		// dataEnd + 5 lands inside the raw Bloom filter bitset (not its header).
+		p := copyAndFlip("corrupt_bloom", dataEnd+5)
+		if s, err := OpenSSTable(p, 10); !errors.Is(err, ErrCorruptSSTable) {
+			if s != nil {
+				_ = s.Close()
+			}
+			t.Fatalf("expected ErrCorruptSSTable for flipped bloom bitset byte, got %v", err)
+		}
+	})
+
+	t.Run("flip byte in sparse index section breaks OpenSSTable", func(t *testing.T) {
+		// Flip 1 byte inside maxKey (right before the 4B index CRC) so only index CRC catches it.
+		indexFlip := int64(len(orig)) - int64(sstFooterSize) - int64(sstCRCSize) - 2
+		p := copyAndFlip("corrupt_index", indexFlip)
+		if s, err := OpenSSTable(p, 10); !errors.Is(err, ErrCorruptSSTable) {
+			if s != nil {
+				_ = s.Close()
+			}
+			t.Fatalf("expected ErrCorruptSSTable for flipped sparse index byte, got %v", err)
+		}
+	})
+
+	t.Run("flip byte in footer breaks OpenSSTable", func(t *testing.T) {
+		// Byte 17 of footer is inside entryCount (still > 0 after flipping bit 0, so only footer CRC catches it!).
+		footerFlip := int64(len(orig)) - int64(sstFooterSize) + 17
+		p := copyAndFlip("corrupt_footer", footerFlip)
+		if s, err := OpenSSTable(p, 10); !errors.Is(err, ErrCorruptSSTable) {
+			if s != nil {
+				_ = s.Close()
+			}
+			t.Fatalf("expected ErrCorruptSSTable for flipped footer byte, got %v", err)
+		}
+	})
+}
+
+func TestSSTableRejectsLegacyMagic(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name  string
+		magic uint32
+	}{
+		{"v1_TMBR", 0x544D4252},
+		{"v2_TMBS", 0x544D4253},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, tc.name+".sst")
+			buf := make([]byte, 80)
+			// Put legacy magic in final 4 bytes just like v1/v2 SSTables.
+			buf[len(buf)-4] = byte(tc.magic)
+			buf[len(buf)-3] = byte(tc.magic >> 8)
+			buf[len(buf)-2] = byte(tc.magic >> 16)
+			buf[len(buf)-1] = byte(tc.magic >> 24)
+			if err := os.WriteFile(p, buf, 0644); err != nil {
+				t.Fatal(err)
+			}
+
+			_, err := OpenSSTable(p, 1)
+			if !errors.Is(err, ErrCorruptSSTable) {
+				t.Fatalf("expected ErrCorruptSSTable, got %v", err)
+			}
+			if !strings.Contains(strings.ToLower(err.Error()), "legacy") &&
+				!strings.Contains(strings.ToLower(err.Error()), "unsupported") {
+				t.Fatalf("expected clear legacy format message, got: %v", err)
+			}
+		})
+	}
+}
