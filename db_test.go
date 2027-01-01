@@ -557,6 +557,138 @@ func TestDBDisableSyncPersistsAcrossReopen(t *testing.T) {
 	}
 }
 
+func TestDBDirectoryLockPreventsDoubleOpenAndReleasesOnClose(t *testing.T) {
+	dir := t.TempDir()
+
+	db1, err := OpenDB(dir)
+	if err != nil {
+		t.Fatalf("first OpenDB failed: %v", err)
+	}
+	if err := db1.Put("k", "v"); err != nil {
+		_ = db1.Close()
+		t.Fatalf("Put failed: %v", err)
+	}
+
+	// Second open on the same directory must fail while db1 is active.
+	db2, err := OpenDB(dir)
+	if !errors.Is(err, ErrDirLocked) {
+		if db2 != nil {
+			_ = db2.Close()
+		}
+		_ = db1.Close()
+		t.Fatalf("expected ErrDirLocked on second OpenDB, got db=%v, err=%v", db2, err)
+	}
+	if db2 != nil {
+		_ = db2.Close()
+		t.Fatalf("expected nil DB on locked open")
+	}
+
+	if err := db1.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	// Reopen after Close must succeed and retain data.
+	db3, err := OpenDB(dir)
+	if err != nil {
+		t.Fatalf("OpenDB after Close failed: %v", err)
+	}
+	defer db3.Close()
+
+	if v, ok, err := db3.Get("k"); err != nil || !ok || v != "v" {
+		t.Fatalf("Get(k) after reopen: got (%q, %v, %v), want (\"v\", true, nil)", v, ok, err)
+	}
+}
+
+func TestDBDirectoryLockReleasedOnFailedOpen(t *testing.T) {
+	t.Run("releases lock when recoverCompaction fails", func(t *testing.T) {
+		dir := t.TempDir()
+		commitPath := filepath.Join(dir, compactCommitFile)
+		// Single-line compact.commit triggers corrupt commit marker error.
+		if err := os.WriteFile(commitPath, []byte("corrupt_only_one_line"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		if db, err := OpenDB(dir); err == nil {
+			_ = db.Close()
+			t.Fatalf("expected OpenDB to fail on corrupt compact.commit")
+		}
+
+		// Fix the bad file and verify directory lock was released.
+		if err := os.Remove(commitPath); err != nil {
+			t.Fatal(err)
+		}
+		db, err := OpenDB(dir)
+		if err != nil {
+			t.Fatalf("expected OpenDB to succeed after failed open released lock, got: %v", err)
+		}
+		_ = db.Close()
+	})
+
+	t.Run("releases lock when loadSSTables fails", func(t *testing.T) {
+		dir := t.TempDir()
+		badSST := filepath.Join(dir, "sst_000001.sst")
+		if err := os.WriteFile(badSST, []byte("bad_sst"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		if db, err := OpenDB(dir); !errors.Is(err, ErrCorruptSSTable) {
+			if db != nil {
+				_ = db.Close()
+			}
+			t.Fatalf("expected ErrCorruptSSTable, got: %v", err)
+		}
+
+		if err := os.Remove(badSST); err != nil {
+			t.Fatal(err)
+		}
+		db, err := OpenDB(dir)
+		if err != nil {
+			t.Fatalf("expected OpenDB to succeed after failed loadSSTables released lock, got: %v", err)
+		}
+		_ = db.Close()
+	})
+
+	t.Run("releases lock when WAL replay fails", func(t *testing.T) {
+		dir := t.TempDir()
+		db, err := OpenDB(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Put("k", "secret"); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		_ = db.Close()
+
+		// Corrupt WAL payload to trigger ErrCorruptWAL during Replay.
+		walPath := filepath.Join(dir, "wal.log")
+		raw, err := os.ReadFile(walPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw[len(raw)-1] ^= 0xFF
+		if err := os.WriteFile(walPath, raw, 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		if db2, err := OpenDB(dir); !errors.Is(err, ErrCorruptWAL) {
+			if db2 != nil {
+				_ = db2.Close()
+			}
+			t.Fatalf("expected ErrCorruptWAL, got: %v", err)
+		}
+
+		if err := os.Remove(walPath); err != nil {
+			t.Fatal(err)
+		}
+		db3, err := OpenDB(dir)
+		if err != nil {
+			t.Fatalf("expected OpenDB to succeed after failed wal.Replay released lock, got: %v", err)
+		}
+		_ = db3.Close()
+	})
+}
+
 func TestDBGetSurfacesSSTableError(t *testing.T) {
 	dir := t.TempDir()
 	db, err := OpenDBWithOptions(dir, Options{CompactionThreshold: -1})

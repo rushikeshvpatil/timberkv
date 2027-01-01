@@ -14,6 +14,7 @@ import (
 const (
 	defaultMemtableLimit       = 4 * 1024 * 1024 // 4 MB
 	defaultCompactionThreshold = 4               // compact when SSTable count reaches 4
+	dirLockFile                = "LOCK"
 )
 
 // ErrDBClosed is returned when an operation is attempted on a closed DB.
@@ -21,6 +22,9 @@ var ErrDBClosed = errors.New("timberkv: database is closed")
 
 // ErrDBFailed is returned when the database enters an unrecoverable error state.
 var ErrDBFailed = errors.New("timberkv: database failed")
+
+// ErrDirLocked is returned when another open DB holds the directory lock.
+var ErrDirLocked = errors.New("timberkv: database directory is locked")
 
 // Options configures DB thresholds and behavior.
 type Options struct {
@@ -42,6 +46,7 @@ type DB struct {
 	compactMu           sync.Mutex // always acquire before mu when both are needed
 	mu                  sync.RWMutex
 	dir                 string
+	lock                *dirLock
 	memtable            *Skiplist
 	memtableLimit       int
 	compactionThreshold int
@@ -79,18 +84,26 @@ func OpenDBWithOptions(dir string, opts Options) (*DB, error) {
 		compactThresh = defaultCompactionThreshold
 	}
 
+	lock, err := acquireDirLock(dir)
+	if err != nil {
+		return nil, err
+	}
+
 	if err := recoverCompaction(dir); err != nil {
+		_ = lock.release()
 		return nil, err
 	}
 
 	sstables, nextID, err := loadSSTables(dir)
 	if err != nil {
+		_ = lock.release()
 		return nil, err
 	}
 
 	wal, err := OpenWALWithSync(filepath.Join(dir, "wal.log"), !opts.DisableSync)
 	if err != nil {
 		closeSSTables(sstables)
+		_ = lock.release()
 		return nil, err
 	}
 
@@ -98,11 +111,13 @@ func OpenDBWithOptions(dir string, opts Options) (*DB, error) {
 	if err := wal.Replay(mem); err != nil {
 		_ = wal.Close()
 		closeSSTables(sstables)
+		_ = lock.release()
 		return nil, err
 	}
 
 	db := &DB{
 		dir:                 dir,
+		lock:                lock,
 		memtable:            mem,
 		memtableLimit:       limit,
 		compactionThreshold: compactThresh,
@@ -342,5 +357,8 @@ func (db *DB) Close() error {
 		}
 	}
 	db.sstables = nil
+	if err := db.lock.release(); err != nil && firstErr == nil {
+		firstErr = err
+	}
 	return firstErr
 }
