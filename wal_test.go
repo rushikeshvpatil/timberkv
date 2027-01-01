@@ -192,6 +192,7 @@ type failingWALFile struct {
 	writeHook    func(p []byte) (int, error)
 	truncateHook func(size int64) error
 	syncHook     func() error
+	closeHook    func() error
 }
 
 func (f *failingWALFile) Write(p []byte) (int, error) {
@@ -213,6 +214,13 @@ func (f *failingWALFile) Sync() error {
 		return f.syncHook()
 	}
 	return f.File.Sync()
+}
+
+func (f *failingWALFile) Close() error {
+	if f.closeHook != nil {
+		return f.closeHook()
+	}
+	return f.File.Close()
 }
 
 func TestWALAppendPartialAndFailedWriteRollback(t *testing.T) {

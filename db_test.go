@@ -136,8 +136,12 @@ func TestDBRecoveryAfterTornWAL(t *testing.T) {
 	}
 	_ = db.Close()
 
-	// Append torn partial bytes to wal.log to simulate crash mid-write
-	walPath := filepath.Join(dir, "wal.log")
+	// Append torn partial bytes to active WAL segment to simulate crash mid-write
+	walFiles, _, err := listWALFiles(dir)
+	if err != nil || len(walFiles) == 0 {
+		t.Fatalf("listWALFiles failed: files=%v err=%v", walFiles, err)
+	}
+	walPath := walFiles[len(walFiles)-1].path
 	f, err := os.OpenFile(walPath, os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
 		t.Fatalf("open wal failed: %v", err)
@@ -661,7 +665,11 @@ func TestDBDirectoryLockReleasedOnFailedOpen(t *testing.T) {
 		_ = db.Close()
 
 		// Corrupt WAL payload to trigger ErrCorruptWAL during Replay.
-		walPath := filepath.Join(dir, "wal.log")
+		walFiles, _, err := listWALFiles(dir)
+		if err != nil || len(walFiles) == 0 {
+			t.Fatalf("listWALFiles failed: files=%v err=%v", walFiles, err)
+		}
+		walPath := walFiles[len(walFiles)-1].path
 		raw, err := os.ReadFile(walPath)
 		if err != nil {
 			t.Fatal(err)

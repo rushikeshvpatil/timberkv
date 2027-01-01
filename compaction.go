@@ -8,24 +8,43 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const compactCommitFile = "compact.commit"
 
 type compactOps struct {
-	remove  func(string) error
-	rename  func(string, string) error
-	open    func(string, int) (*SSTable, error)
-	syncDir func(string) error
+	remove         func(string) error
+	rename         func(string, string) error
+	open           func(string, int) (*SSTable, error)
+	syncDir        func(string) error
+	writeSST       func(path string, id int, entries []*Node, syncDir func(string) error) (*SSTable, error)
+	onFlushBackoff func(time.Duration)
 }
 
 func defaultCompactOps() compactOps {
 	return compactOps{
-		remove:  os.Remove,
-		rename:  os.Rename,
-		open:    OpenSSTable,
-		syncDir: defaultSyncDir,
+		remove:   os.Remove,
+		rename:   os.Rename,
+		open:     OpenSSTable,
+		syncDir:  defaultSyncDir,
+		writeSST: WriteSSTableWithDirSync,
 	}
+}
+
+func (o compactOps) writeSSTable(path string, id int, entries []*Node) (*SSTable, error) {
+	fn := o.writeSST
+	if fn == nil {
+		fn = WriteSSTableWithDirSync
+	}
+	return fn(path, id, entries, o.syncDir)
+}
+
+func (o compactOps) removeFile(path string) error {
+	if o.remove != nil {
+		return o.remove(path)
+	}
+	return os.Remove(path)
 }
 
 type mergeCursor struct {
@@ -298,6 +317,10 @@ func (db *DB) markFailedLocked(err error) error {
 	db.failedErr = wrapped
 	closeSSTables(db.sstables)
 	db.sstables = nil
+	db.signalStopFlushLocked()
+	if db.flushCond != nil {
+		db.flushCond.Broadcast()
+	}
 	return wrapped
 }
 

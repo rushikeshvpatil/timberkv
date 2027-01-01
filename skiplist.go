@@ -104,6 +104,11 @@ func (s *Skiplist) Size() int {
 	return s.size
 }
 
+// Empty reports whether the SkipList holds no entries (including tombstones).
+func (s *Skiplist) Empty() bool {
+	return s == nil || s.head.Next[0] == nil
+}
+
 // Entries returns all nodes in ascending key order.
 func (s *Skiplist) Entries() []*Node {
 	var entries []*Node

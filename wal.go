@@ -33,11 +33,15 @@ type walFile interface {
 }
 
 // WAL is an append-only binary log that persists writes before they hit the MemTable.
+// Version compatibility note: downgrading a database directory containing wal_*.log
+// segments to an older build is unsupported because older builds only replay wal.log
+// and ignore numbered wal_*.log files.
 type WAL struct {
 	file       walFile
 	sync       bool
 	goodOffset int64
 	writeErr   error
+	closed     bool
 }
 
 // OpenWAL opens an existing WAL file or creates a new one with fsync enabled on every write.
@@ -101,6 +105,9 @@ func newWALFromFile(f walFile, syncWrites bool) (*WAL, error) {
 func (w *WAL) Append(key, value string, tombstone bool) error {
 	if w.writeErr != nil {
 		return w.writeErr
+	}
+	if w.closed {
+		return ErrWALFailed
 	}
 
 	keyLen := len(key)
@@ -236,7 +243,40 @@ func (w *WAL) Reset() error {
 	return nil
 }
 
-// Close closes the underlying WAL file handle.
+// Err returns the permanent failure error latched on the WAL, if any.
+func (w *WAL) Err() error {
+	return w.writeErr
+}
+
+// SyncAndClose fsyncs the WAL (even when DisableSync skipped per-write fsyncs)
+// and closes its file handle before rotating to a newer WAL segment.
+// Any fsync or close failure latches ErrWALFailed and rejects all further writes.
+func (w *WAL) SyncAndClose() error {
+	if w.writeErr != nil {
+		return w.writeErr
+	}
+	if w.closed {
+		return ErrWALFailed
+	}
+	// Always fsync the frozen WAL before switching to a new segment so older writes
+	// cannot be lost ahead of newer records on power failure under DisableSync.
+	if syncErr := w.file.Sync(); syncErr != nil {
+		w.writeErr = fmt.Errorf("%w: fsync failed: %w", ErrWALFailed, syncErr)
+		return w.writeErr
+	}
+	w.closed = true
+	if closeErr := w.file.Close(); closeErr != nil {
+		w.writeErr = fmt.Errorf("%w: close failed: %w", ErrWALFailed, closeErr)
+		return w.writeErr
+	}
+	return nil
+}
+
+// Close closes the underlying WAL file handle cleanly (idempotent if already closed).
 func (w *WAL) Close() error {
+	if w == nil || w.closed {
+		return nil
+	}
+	w.closed = true
 	return w.file.Close()
 }

@@ -63,16 +63,17 @@ func TestDirSyncCallSitesVerifyAllTransitions(t *testing.T) {
 	if err := db.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if dbSyncs != 1 {
-		t.Fatalf("expected 1 dir sync after Flush SSTable rename, got %d", dbSyncs)
+	// Each Flush cycle performs 3 dir syncs: new WAL creation, SSTable rename, old WAL unlink.
+	if dbSyncs != 3 {
+		t.Fatalf("expected 3 dir syncs after Flush (new WAL, SSTable rename, old WAL unlink), got %d", dbSyncs)
 	}
 
 	_ = db.Put("b", "2")
 	if err := db.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if dbSyncs != 2 {
-		t.Fatalf("expected 2 dir syncs after second Flush, got %d", dbSyncs)
+	if dbSyncs != 6 {
+		t.Fatalf("expected 6 dir syncs after second Flush, got %d", dbSyncs)
 	}
 
 	beforeCompact := dbSyncs
@@ -172,7 +173,12 @@ func TestDirSyncFailurePreservesDataAndWALOnFlush(t *testing.T) {
 		t.Fatalf("after failed Flush dead key resurrected: (%q, %v, %v)", v, ok, err)
 	}
 
-	walInfo, err := os.Stat(filepath.Join(dir, "wal.log"))
+	walFiles, _, err := listWALFiles(dir)
+	if err != nil || len(walFiles) == 0 {
+		_ = db.Close()
+		t.Fatalf("expected active WAL preserved after failed Flush dir sync, files=%v err=%v", walFiles, err)
+	}
+	walInfo, err := os.Stat(walFiles[len(walFiles)-1].path)
 	if err != nil || walInfo.Size() == 0 {
 		_ = db.Close()
 		t.Fatalf("expected non-empty WAL preserved after failed Flush dir sync, info=%v err=%v", walInfo, err)
