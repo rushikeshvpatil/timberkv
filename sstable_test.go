@@ -369,3 +369,78 @@ func TestSSTableRejectsLegacyMagic(t *testing.T) {
 		})
 	}
 }
+
+func TestSSTableWriterIncremental(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "inc.sst")
+
+	// Empty writer cannot Finish and cleans up .tmp.
+	emptyW, err := NewSSTableWriter(filepath.Join(dir, "empty.sst"), 10)
+	if err != nil {
+		t.Fatalf("NewSSTableWriter failed: %v", err)
+	}
+	if err := emptyW.Finish(); err == nil {
+		t.Fatalf("expected empty Finish to fail")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "empty.sst.tmp")); !os.IsNotExist(err) {
+		t.Fatalf("expected empty .tmp cleaned up")
+	}
+
+	// Abort cleans up partial .tmp file.
+	abortPath := filepath.Join(dir, "aborted.sst")
+	abortW, err := NewSSTableWriter(abortPath, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := abortW.Add(&Node{Key: "a", Value: "1"}); err != nil {
+		t.Fatal(err)
+	}
+	abortW.Abort()
+	if _, err := os.Stat(abortPath + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("expected aborted .tmp removed")
+	}
+
+	// Incremental stream across multiple sparse blocks + unsorted key guard.
+	w, err := NewSSTableWriter(path, 40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Abort()
+
+	for i := 0; i < 40; i++ {
+		if err := w.Add(&Node{
+			Key:   fmt.Sprintf("k_%04d", i),
+			Value: fmt.Sprintf("v_%04d", i),
+		}); err != nil {
+			t.Fatalf("Add(%d) failed: %v", i, err)
+		}
+	}
+	if err := w.Add(&Node{Key: "k_0039", Value: "dup"}); err == nil {
+		t.Fatalf("expected duplicate key Add to fail")
+	}
+	if err := w.Add(&Node{Key: "k_0010", Value: "out_of_order"}); err == nil {
+		t.Fatalf("expected out-of-order key Add to fail")
+	}
+	if w.Count() != 40 {
+		t.Fatalf("expected Count()=40, got %d", w.Count())
+	}
+	if err := w.Finish(); err != nil {
+		t.Fatalf("Finish failed: %v", err)
+	}
+	// Abort after Finish must be a safe no-op.
+	w.Abort()
+
+	sst, err := OpenSSTable(path, 1)
+	if err != nil {
+		t.Fatalf("OpenSSTable failed: %v", err)
+	}
+	defer sst.Close()
+
+	for i := 0; i < 40; i++ {
+		k := fmt.Sprintf("k_%04d", i)
+		node, ok, err := sst.Get(k)
+		if err != nil || !ok || node.Value != fmt.Sprintf("v_%04d", i) {
+			t.Fatalf("Get(%s): got (%+v, ok=%v, err=%v)", k, node, ok, err)
+		}
+	}
+}

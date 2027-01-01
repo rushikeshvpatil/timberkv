@@ -40,9 +40,9 @@ func (h *mergeMinHeap) Pop() any {
 	return item
 }
 
-// mergeSSTables runs a streaming k-way merge across tables (ordered oldest -> newest),
-// retaining only the newest entry per key and dropping tombstones when dropTombstones is true.
-func mergeSSTables(tables []*SSTable, dropTombstones bool) ([]*Node, error) {
+// streamMergeSSTables runs a streaming k-way merge across tables (ordered oldest -> newest),
+// feeding each winning entry directly into w without buffering output entries in memory.
+func streamMergeSSTables(tables []*SSTable, dropTombstones bool, w *SSTableWriter) error {
 	h := make(mergeMinHeap, 0, len(tables))
 	for rank, tbl := range tables {
 		it := tbl.NewIterator()
@@ -51,13 +51,12 @@ func mergeSSTables(tables []*SSTable, dropTombstones bool) ([]*Node, error) {
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
 		h = append(h, &mergeCursor{node: node, rank: rank, it: it})
 	}
 	heap.Init(&h)
 
-	var merged []*Node
 	for h.Len() > 0 {
 		// Highest-rank (newest) cursor for this key pops first because Less breaks ties by rank.
 		top := heap.Pop(&h).(*mergeCursor)
@@ -68,7 +67,7 @@ func mergeSSTables(tables []*SSTable, dropTombstones bool) ([]*Node, error) {
 			top.node = nextNode
 			heap.Push(&h, top)
 		} else if !errors.Is(err, io.EOF) {
-			return nil, err
+			return err
 		}
 
 		// Drain any older versions of the same key from the other SSTables.
@@ -78,16 +77,18 @@ func mergeSSTables(tables []*SSTable, dropTombstones bool) ([]*Node, error) {
 				dup.node = nextNode
 				heap.Push(&h, dup)
 			} else if !errors.Is(err, io.EOF) {
-				return nil, err
+				return err
 			}
 		}
 
 		if dropTombstones && winner.Tombstone {
 			continue
 		}
-		merged = append(merged, winner)
+		if err := w.Add(winner); err != nil {
+			return err
+		}
 	}
-	return merged, nil
+	return nil
 }
 
 // Compact merges all currently flushed SSTables into a single clean SSTable,
@@ -106,29 +107,36 @@ func (db *DB) Compact() error {
 	copy(tables, db.sstables)
 	db.mu.RUnlock()
 
-	// Compacting from tables[0] (oldest) guarantees no older SSTable exists underneath.
-	merged, err := mergeSSTables(tables, true)
-	if err != nil {
-		return err
+	totalExpected := 0
+	for _, tbl := range tables {
+		totalExpected += tbl.entryCount
 	}
 
 	targetID := tables[len(tables)-1].id
 	targetName := fmt.Sprintf("sst_%06d.sst", targetID)
 	targetPath := filepath.Join(db.dir, targetName)
-	stageName := ""
-	stagePath := ""
+	stageName := targetName + ".compact"
+	stagePath := filepath.Join(db.dir, stageName)
 
-	if len(merged) > 0 {
-		stageName = targetName + ".compact"
-		stagePath = filepath.Join(db.dir, stageName)
-		staged, err := WriteSSTable(stagePath, targetID, merged)
-		if err != nil {
-			return err
-		}
-		// Close staged handle; we'll reopen after committing and replacing old files.
-		_ = staged.Close()
-	} else {
+	writer, err := NewSSTableWriter(stagePath, totalExpected)
+	if err != nil {
+		return err
+	}
+	defer writer.Abort()
+
+	// Compacting from tables[0] (oldest) guarantees no older SSTable exists underneath.
+	if err := streamMergeSSTables(tables, true, writer); err != nil {
+		return err
+	}
+
+	if writer.Count() == 0 {
+		// Every entry was a dropped tombstone; discard the staged file and write no SSTable.
+		writer.Abort()
 		targetName = ""
+		stageName = ""
+		stagePath = ""
+	} else if err := writer.Finish(); err != nil {
+		return err
 	}
 
 	oldNames := make([]string, len(tables))

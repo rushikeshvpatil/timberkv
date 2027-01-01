@@ -2,7 +2,13 @@ package timberkv
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func BenchmarkDBPutSync(b *testing.B) {
@@ -138,4 +144,108 @@ func BenchmarkDBGetSSTableMiss(b *testing.B) {
 		}
 	}
 	b.StopTimer()
+}
+
+func BenchmarkCompaction(b *testing.B) {
+	// Prepare 4 template SSTables (2,000 entries x 1 KB each = ~8 MB total input).
+	tmplDir := b.TempDir()
+	const (
+		numTables      = 4
+		entriesPerFile = 2000
+	)
+	val := strings.Repeat("x", 1024)
+	for tIdx := 1; tIdx <= numTables; tIdx++ {
+		entries := make([]*Node, entriesPerFile)
+		for j := 0; j < entriesPerFile; j++ {
+			// Overlap half the keyspace across tables so merge handles duplicates & unique keys.
+			keyNum := (tIdx-1)*(entriesPerFile/2) + j
+			entries[j] = &Node{
+				Key:   fmt.Sprintf("cmp_key_%06d", keyNum),
+				Value: val,
+			}
+		}
+		path := filepath.Join(tmplDir, fmt.Sprintf("sst_%06d.sst", tIdx))
+		sst, err := WriteSSTable(path, tIdx, entries)
+		if err != nil {
+			b.Fatal(err)
+		}
+		_ = sst.Close()
+	}
+
+	var totalPeakDelta uint64
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		workDir := filepath.Join(b.TempDir(), "run")
+		if err := os.MkdirAll(workDir, 0755); err != nil {
+			b.Fatal(err)
+		}
+		for tIdx := 1; tIdx <= numTables; tIdx++ {
+			name := fmt.Sprintf("sst_%06d.sst", tIdx)
+			raw, err := os.ReadFile(filepath.Join(tmplDir, name))
+			if err != nil {
+				b.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(workDir, name), raw, 0644); err != nil {
+				b.Fatal(err)
+			}
+		}
+		db, err := OpenDBWithOptions(workDir, Options{CompactionThreshold: -1})
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		runtime.GC()
+		var baseStats runtime.MemStats
+		runtime.ReadMemStats(&baseStats)
+
+		var peakHeap atomic.Uint64
+		peakHeap.Store(baseStats.HeapAlloc)
+		stopSample := make(chan struct{})
+		sampleDone := make(chan struct{})
+		go func() {
+			defer close(sampleDone)
+			var ms runtime.MemStats
+			for {
+				runtime.ReadMemStats(&ms)
+				for {
+					cur := peakHeap.Load()
+					if ms.HeapAlloc <= cur || peakHeap.CompareAndSwap(cur, ms.HeapAlloc) {
+						break
+					}
+				}
+				select {
+				case <-stopSample:
+					return
+				case <-time.After(100 * time.Microsecond):
+				}
+			}
+		}()
+
+		b.StartTimer()
+		err = db.Compact()
+		b.StopTimer()
+
+		close(stopSample)
+		<-sampleDone
+		if err != nil {
+			_ = db.Close()
+			b.Fatal(err)
+		}
+
+		var endStats runtime.MemStats
+		runtime.ReadMemStats(&endStats)
+		peak := peakHeap.Load()
+		if endStats.HeapAlloc > peak {
+			peak = endStats.HeapAlloc
+		}
+		if peak > baseStats.HeapAlloc {
+			totalPeakDelta += peak - baseStats.HeapAlloc
+		}
+		_ = db.Close()
+	}
+
+	b.ReportMetric(float64(totalPeakDelta)/float64(b.N), "peak-heap-B/op")
 }

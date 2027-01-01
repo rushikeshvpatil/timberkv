@@ -45,133 +45,200 @@ type SSTable struct {
 	maxKey     string
 }
 
-// WriteSSTable writes strictly sorted entries atomically to path (via a .tmp file + rename)
-// and returns the opened SSTable ready for reads.
-func WriteSSTable(path string, id int, entries []*Node) (*SSTable, error) {
-	if len(entries) == 0 {
-		return nil, errors.New("sstable: cannot write empty table")
-	}
-	for i := 1; i < len(entries); i++ {
-		if entries[i].Key <= entries[i-1].Key {
-			return nil, errors.New("sstable: entries must be strictly sorted with unique keys")
-		}
-	}
+// SSTableWriter streams strictly sorted entries to a temporary SSTable file and
+// promotes it atomically to the destination path on Finish.
+type SSTableWriter struct {
+	path       string
+	tmpPath    string
+	file       *os.File
+	bw         *bufio.Writer
+	bloom      *BloomFilter
+	sparse     []sstIndexEntry
+	blockBuf   bytes.Buffer
+	hdrBuf     [9]byte // [4B KeyLen][4B ValLen][1B Tombstone]
+	offset     int64
+	entryCount int
+	lastKey    string
+	hasLastKey bool
+	closed     bool
+}
 
+// NewSSTableWriter creates an incremental SSTable writer sized for expectedKeys.
+func NewSSTableWriter(path string, expectedKeys int) (*SSTableWriter, error) {
 	tmpPath := path + ".tmp"
 	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 	if err != nil {
 		return nil, err
 	}
-	cleanupTmp := func() {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
+	sparseCap := 0
+	if expectedKeys > 0 {
+		sparseCap = (expectedKeys + sstSparseInterval - 1) / sstSparseInterval
+	}
+	return &SSTableWriter{
+		path:    path,
+		tmpPath: tmpPath,
+		file:    f,
+		bw:      bufio.NewWriterSize(f, 64*1024),
+		bloom:   NewBloomFilter(expectedKeys, defaultBloomFPRate),
+		sparse:  make([]sstIndexEntry, 0, sparseCap),
+	}, nil
+}
+
+// Add appends one entry in strictly ascending key order.
+func (w *SSTableWriter) Add(e *Node) error {
+	if w.closed {
+		return errors.New("sstable: writer is closed")
+	}
+	if w.hasLastKey && e.Key <= w.lastKey {
+		return errors.New("sstable: entries must be strictly sorted with unique keys")
+	}
+	if w.entryCount%sstSparseInterval == 0 {
+		if err := w.flushBlock(); err != nil {
+			return err
+		}
+		w.sparse = append(w.sparse, sstIndexEntry{Key: e.Key, Offset: w.offset})
+	}
+	w.bloom.Add(e.Key)
+
+	binary.LittleEndian.PutUint32(w.hdrBuf[0:4], uint32(len(e.Key)))
+	binary.LittleEndian.PutUint32(w.hdrBuf[4:8], uint32(len(e.Value)))
+	if e.Tombstone {
+		w.hdrBuf[8] = 1
+	} else {
+		w.hdrBuf[8] = 0
 	}
 
-	bw := bufio.NewWriterSize(f, 64*1024)
-	var offset int64
-	sparse := make([]sstIndexEntry, 0, (len(entries)+sstSparseInterval-1)/sstSparseInterval)
-	bloom := NewBloomFilter(len(entries), defaultBloomFPRate)
+	w.blockBuf.Write(w.hdrBuf[:])
+	w.blockBuf.WriteString(e.Key)
+	w.blockBuf.WriteString(e.Value)
+	w.lastKey = e.Key
+	w.hasLastKey = true
+	w.entryCount++
+	return nil
+}
 
-	// 1. Write sorted data blocks (one per sstSparseInterval) with trailing CRC32.
-	var blockBuf bytes.Buffer
-	var hdr [9]byte // [4B KeyLen][4B ValLen][1B Tombstone]
-	flushBlock := func() error {
-		if blockBuf.Len() == 0 {
-			return nil
-		}
-		if _, err := bw.Write(blockBuf.Bytes()); err != nil {
-			return err
-		}
-		if err := writeCRC32(bw, blockBuf.Bytes()); err != nil {
-			return err
-		}
-		offset += int64(blockBuf.Len()) + sstCRCSize
-		blockBuf.Reset()
+func (w *SSTableWriter) flushBlock() error {
+	if w.blockBuf.Len() == 0 {
 		return nil
 	}
-
-	for i, e := range entries {
-		if i%sstSparseInterval == 0 {
-			if err := flushBlock(); err != nil {
-				cleanupTmp()
-				return nil, err
-			}
-			sparse = append(sparse, sstIndexEntry{Key: e.Key, Offset: offset})
-		}
-		bloom.Add(e.Key)
-
-		binary.LittleEndian.PutUint32(hdr[0:4], uint32(len(e.Key)))
-		binary.LittleEndian.PutUint32(hdr[4:8], uint32(len(e.Value)))
-		if e.Tombstone {
-			hdr[8] = 1
-		} else {
-			hdr[8] = 0
-		}
-
-		blockBuf.Write(hdr[:])
-		blockBuf.WriteString(e.Key)
-		blockBuf.WriteString(e.Value)
+	if _, err := w.bw.Write(w.blockBuf.Bytes()); err != nil {
+		return err
 	}
-	if err := flushBlock(); err != nil {
-		cleanupTmp()
-		return nil, err
+	if err := writeCRC32(w.bw, w.blockBuf.Bytes()); err != nil {
+		return err
+	}
+	w.offset += int64(w.blockBuf.Len()) + sstCRCSize
+	w.blockBuf.Reset()
+	return nil
+}
+
+// Count returns the number of entries added so far.
+func (w *SSTableWriter) Count() int {
+	return w.entryCount
+}
+
+// Abort closes and deletes the temporary SSTable file if Finish has not succeeded.
+func (w *SSTableWriter) Abort() {
+	if w.closed {
+		return
+	}
+	w.closed = true
+	_ = w.file.Close()
+	_ = os.Remove(w.tmpPath)
+}
+
+// Finish writes the Bloom filter, sparse index, and footer, fsyncs, and renames to path.
+func (w *SSTableWriter) Finish() error {
+	if w.closed {
+		return errors.New("sstable: writer is closed")
+	}
+	if w.entryCount == 0 {
+		w.Abort()
+		return errors.New("sstable: cannot write empty table")
 	}
 
-	filterOffset := offset
+	if err := w.flushBlock(); err != nil {
+		w.Abort()
+		return err
+	}
+
+	filterOffset := w.offset
 
 	// 2. Write Bloom filter section + trailing CRC32.
-	bloomBytes := bloom.Encode()
-	if _, err := bw.Write(bloomBytes); err != nil {
-		cleanupTmp()
-		return nil, err
+	bloomBytes := w.bloom.Encode()
+	if _, err := w.bw.Write(bloomBytes); err != nil {
+		w.Abort()
+		return err
 	}
-	if err := writeCRC32(bw, bloomBytes); err != nil {
-		cleanupTmp()
-		return nil, err
+	if err := writeCRC32(w.bw, bloomBytes); err != nil {
+		w.Abort()
+		return err
 	}
 	indexOffset := filterOffset + int64(len(bloomBytes)) + sstCRCSize
 
 	// 3. Write sparse index section + trailing CRC32.
-	indexBytes := encodeSparseIndex(sparse, entries[len(entries)-1].Key)
-	if _, err := bw.Write(indexBytes); err != nil {
-		cleanupTmp()
-		return nil, err
+	indexBytes := encodeSparseIndex(w.sparse, w.lastKey)
+	if _, err := w.bw.Write(indexBytes); err != nil {
+		w.Abort()
+		return err
 	}
-	if err := writeCRC32(bw, indexBytes); err != nil {
-		cleanupTmp()
-		return nil, err
+	if err := writeCRC32(w.bw, indexBytes); err != nil {
+		w.Abort()
+		return err
 	}
 
 	// 4. Write fixed 28-byte footer: [filterOffset][indexOffset][entryCount][footerCRC32][magic].
 	var footer [sstFooterSize]byte
 	binary.LittleEndian.PutUint64(footer[0:8], uint64(filterOffset))
 	binary.LittleEndian.PutUint64(footer[8:16], uint64(indexOffset))
-	binary.LittleEndian.PutUint32(footer[16:20], uint32(len(entries)))
+	binary.LittleEndian.PutUint32(footer[16:20], uint32(w.entryCount))
 	binary.LittleEndian.PutUint32(footer[20:24], crc32.ChecksumIEEE(footer[0:20]))
 	binary.LittleEndian.PutUint32(footer[24:28], sstMagic)
-	if _, err := bw.Write(footer[:]); err != nil {
-		cleanupTmp()
-		return nil, err
+	if _, err := w.bw.Write(footer[:]); err != nil {
+		w.Abort()
+		return err
 	}
 
-	if err := bw.Flush(); err != nil {
-		cleanupTmp()
-		return nil, err
+	if err := w.bw.Flush(); err != nil {
+		w.Abort()
+		return err
 	}
-	if err := f.Sync(); err != nil {
-		cleanupTmp()
-		return nil, err
+	if err := w.file.Sync(); err != nil {
+		w.Abort()
+		return err
 	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return nil, err
+	w.closed = true
+	if err := w.file.Close(); err != nil {
+		_ = os.Remove(w.tmpPath)
+		return err
 	}
+	if err := os.Rename(w.tmpPath, w.path); err != nil {
+		_ = os.Remove(w.tmpPath)
+		return err
+	}
+	return nil
+}
 
-	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
+// WriteSSTable writes strictly sorted entries atomically to path (via a .tmp file + rename)
+// and returns the opened SSTable ready for reads.
+func WriteSSTable(path string, id int, entries []*Node) (*SSTable, error) {
+	if len(entries) == 0 {
+		return nil, errors.New("sstable: cannot write empty table")
+	}
+	w, err := NewSSTableWriter(path, len(entries))
+	if err != nil {
 		return nil, err
 	}
+	defer w.Abort()
 
+	for _, e := range entries {
+		if err := w.Add(e); err != nil {
+			return nil, err
+		}
+	}
+	if err := w.Finish(); err != nil {
+		return nil, err
+	}
 	return OpenSSTable(path, id)
 }
 

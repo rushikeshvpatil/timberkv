@@ -138,6 +138,15 @@ func TestCompactionAllTombstonesProducesZeroSSTables(t *testing.T) {
 	if files := countSSTFiles(t, dir); len(files) != 0 {
 		t.Fatalf("expected 0 .sst files on disk, got %v", files)
 	}
+	dirEntries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range dirEntries {
+		if strings.Contains(e.Name(), ".tmp") || strings.Contains(e.Name(), ".compact") {
+			t.Fatalf("unexpected temp/compact file left after all-tombstone compaction: %s", e.Name())
+		}
+	}
 	_ = db.Close()
 
 	db2, err := OpenDBWithOptions(dir, Options{CompactionThreshold: -1})
@@ -446,5 +455,51 @@ func TestCompactionRejectsCorruptDataBlock(t *testing.T) {
 
 	if err := db2.Compact(); !errors.Is(err, ErrCorruptSSTable) {
 		t.Fatalf("expected ErrCorruptSSTable from Compact on corrupt data block, got %v", err)
+	}
+}
+
+func TestCompactionBloomSizedFromInputEntries(t *testing.T) {
+	dir := t.TempDir()
+	db, err := OpenDBWithOptions(dir, Options{MemtableLimit: 64 * 1024, CompactionThreshold: -1, DisableSync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const tables = 3
+	const perTable = 500
+	for tbl := 0; tbl < tables; tbl++ {
+		for j := 0; j < perTable; j++ {
+			k := fmt.Sprintf("bloom_%02d_%04d", tbl, j)
+			if err := db.Put(k, "val"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := db.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := db.Compact(); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if len(db.sstables) != 1 {
+		t.Fatalf("expected 1 SSTable, got %d", len(db.sstables))
+	}
+	compacted := db.sstables[0]
+	// 1,500 keys at 1% FP needs ~14,378 bits (~1,800 bytes); verify Bloom isn't tiny.
+	if compacted.bloom.m < 10000 {
+		t.Fatalf("compacted Bloom filter too small (m=%d); expected sized from %d input entries",
+			compacted.bloom.m, tables*perTable)
+	}
+
+	for tbl := 0; tbl < tables; tbl++ {
+		for j := 0; j < perTable; j++ {
+			k := fmt.Sprintf("bloom_%02d_%04d", tbl, j)
+			if got, ok, err := db.Get(k); err != nil || !ok || got != "val" {
+				t.Fatalf("key %s: got (%q, %v, %v)", k, got, ok, err)
+			}
+		}
 	}
 }
