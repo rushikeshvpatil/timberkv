@@ -1,6 +1,7 @@
 package timberkv
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -833,4 +834,87 @@ func TestDBGetSurfacesSSTableError(t *testing.T) {
 	if ok || val != "" {
 		t.Fatalf("expected empty/false on error, never stale old value; got (%q, %v)", val, ok)
 	}
+}
+
+func TestDBOpenFailsOnCorruptFirstRecordKeyLenAndKeepsLegacyWALs(t *testing.T) {
+	t.Run("corrupt first record KeyLen causes OpenDB to fail and preserves WAL file", func(t *testing.T) {
+		dir := t.TempDir()
+		db, err := OpenDBWithOptions(dir, Options{CompactionThreshold: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = db.Put("k1", "v1")
+		_ = db.Put("k2", "v2")
+		_ = db.Put("k3", "v3")
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		walPath := filepath.Join(dir, "wal_000001.log")
+		raw, err := os.ReadFile(walPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		corrupt := bytes.Clone(raw)
+		// Corrupt KeyLen MSB of the first v2 record ([12B file hdr][4B HdrCRC][4B KeyLen]).
+		corrupt[walFileHeaderSize+7] ^= 0x80
+		if err := os.WriteFile(walPath, corrupt, 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		if db2, err := OpenDB(dir); !errors.Is(err, ErrCorruptWAL) {
+			if db2 != nil {
+				_ = db2.Close()
+			}
+			t.Fatalf("expected OpenDB to return ErrCorruptWAL on corrupt first KeyLen, got db=%v err=%v", db2, err)
+		}
+
+		// File must NOT be truncated to 0 bytes.
+		after, err := os.ReadFile(walPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(after, corrupt) {
+			t.Fatalf("expected WAL preserved unchanged after failed OpenDB (len before=%d after=%d)", len(corrupt), len(after))
+		}
+	})
+
+	t.Run("recovers existing legacy v1 wal.log and wal_*.log files", func(t *testing.T) {
+		dir := t.TempDir()
+		v1Log := buildLegacyV1WALBytes([]struct {
+			key, val  string
+			tombstone bool
+		}{
+			{key: "a", val: "from_legacy_wal"},
+			{key: "b", val: "stale"},
+		})
+		v1Seg := buildLegacyV1WALBytes([]struct {
+			key, val  string
+			tombstone bool
+		}{
+			{key: "b", val: "", tombstone: true},
+			{key: "c", val: "from_legacy_seg"},
+		})
+		if err := os.WriteFile(filepath.Join(dir, "wal.log"), v1Log, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "wal_000001.log"), v1Seg, 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		db, err := OpenDBWithOptions(dir, Options{CompactionThreshold: -1})
+		if err != nil {
+			t.Fatalf("OpenDB failed on legacy v1 WALs: %v", err)
+		}
+		defer db.Close()
+
+		for k, want := range map[string]string{"a": "from_legacy_wal", "c": "from_legacy_seg"} {
+			if got, ok, err := db.Get(k); err != nil || !ok || got != want {
+				t.Fatalf("legacy %s mismatch: (%q, %v, %v)", k, got, ok, err)
+			}
+		}
+		if v, ok, err := db.Get("b"); err != nil || ok {
+			t.Fatalf("legacy tombstone resurrected: (%q, %v, %v)", v, ok, err)
+		}
+	})
 }

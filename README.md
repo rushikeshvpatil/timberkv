@@ -47,7 +47,8 @@ A database directory contains:
 
 * **`LOCK`**: Exclusive directory lock (`flock` `LOCK_EX|LOCK_NB` on Unix, exclusive `CreateFile` with `shareMode=0` on Windows).
 * **`wal_%06d.log`** (and legacy **`wal.log`**): Append-only WAL segments.
-  * Each record has a 13-byte header + payload: `[4B CRC32][4B KeyLen][4B ValLen][1B Tombstone][Key][Value]` (CRC32-IEEE covers `[KeyLen..Value]`).
+  * **Version 2 (new segments)**: Starts with a 12-byte file header `[4B magic "TMWL" (0x4C574D54)][4B version = 2][4B fileHeaderCRC32]`. Each record has a 17-byte header + payload: `[4B HeaderCRC32][4B KeyLen][4B ValLen][1B Tombstone][4B PayloadCRC32][Key][Value]`, where `HeaderCRC32` covers `[KeyLen..Tombstone]` and `PayloadCRC32` covers `[Key..Value]`.
+  * **Legacy v1 (existing `wal.log` / `wal_*.log`)**: No file header; 13-byte prefix + payload `[4B CRC32][4B KeyLen][4B ValLen][1B Tombstone][Key][Value]` (CRC32-IEEE covers `[KeyLen..Value]`), still recovered automatically on open.
 * **`sst_%06d.sst`** (format v3, magic `0x544D4233` / `"TMB3"`; legacy `"TMBR"` / `"TMBS"` tables are rejected with `ErrCorruptSSTable`):
   ```text
   [ Block 0 (<=16 entries) + 4B CRC32 ] ... [ Block N-1 + 4B CRC32 ]
@@ -73,7 +74,7 @@ A database directory contains:
 ## Guarantees
 
 * **Write admission semantics**: `Put`/`Delete` returns `nil` only once the mutation is accepted in both the active WAL and MemTable, and returns a non-nil error only when rejected—with the documented caveat that if post-write `fsync` fails after bytes enter the OS page cache, that record may or may not survive a restart.
-* **WAL rollback & failure latching**: Partial/failed `Append`s truncate back to the last good offset (`Truncate` + `Sync`); rollback failure, `fsync` failure, or rotation `SyncAndClose` failure latches `ErrWALFailed` and rejects further writes.
+* **WAL rollback, header validation & failure latching**: During replay, v2 validates `HeaderCRC32` before trusting `KeyLen`/`ValLen`/`Tombstone`. Only real torn tails (incomplete header, incomplete payload with a valid header, or a zero-filled tail reaching EOF) are truncated; any other bad header, bad CRC, or mid-file zeros returns `ErrCorruptWAL` and leaves the WAL file unchanged. Failed or partial `Append`s roll back to `goodOffset` (`Truncate` + `Sync`); rollback failure, `fsync` failure, or rotation `SyncAndClose` failure latches `ErrWALFailed` and rejects further writes.
 * **Checksummed SSTables & error surfacing**: Corruption in WAL records (`ErrCorruptWAL`) or any SSTable section (`ErrCorruptSSTable`) returns an error immediately instead of falling through to older tables.
 * **Bounded MemTables & safe backpressure**: At most one `frozen` MemTable is buffered while background flushing runs. Writers only block when a second MemTable fills, and wake immediately on flush completion, flush error, fatal DB error (`ErrDBFailed`), or `Close()`.
 * **Failed flush preservation & retries**: If a background flush fails, `frozen` remains readable in RAM and its WAL stays on disk while `flusherLoop` retries with exponential backoff (`25ms` doubling up to `2s`, resetting on success; `Flush()` retries immediately and `Close()` interrupts backoff).
@@ -135,36 +136,34 @@ db, err := timberkv.OpenDBWithOptions("./mydata", timberkv.Options{
 
 | Operation | Sync Mode | Throughput | Avg Latency | Total |
 | --- | --- | ---: | ---: | ---: |
-| `Put` (500 ops) | `DisableSync: false` (`fsync`/write) | 1,254 ops/sec | 797.8 µs | 399 ms |
-| `Put` (20,000 ops) | `DisableSync: true` (buffered WAL) | 96,044 ops/sec | 10.4 µs | 208 ms |
-| `Get` SSTable Hit (10,000 ops) | n/a | 72,638 ops/sec | 13.8 µs | 138 ms |
-| `Get` SSTable Miss / Bloom (10,000 ops) | n/a | 948,299 ops/sec | 1.1 µs | 11 ms |
+| `Put` (500 ops) | `DisableSync: false` (`fsync`/write) | 1,134 ops/sec | 882.2 µs | 441 ms |
+| `Put` (20,000 ops) | `DisableSync: true` (buffered WAL) | 67,412 ops/sec | 14.8 µs | 297 ms |
+| `Get` SSTable Hit (10,000 ops) | n/a | 52,780 ops/sec | 18.9 µs | 189 ms |
+| `Get` SSTable Miss / Bloom (10,000 ops) | n/a | 726,570 ops/sec | 1.4 µs | 14 ms |
 
-* **Compaction**: Merged **8 SSTables (2154.76 KB)** into **1 SSTable (1258.31 KB)** in **56 ms** (**41.6% disk saved** after 5,000 overwrites + 5,000 tombstones).
+* **Compaction**: Merged **8 SSTables (2154.76 KB)** into **1 SSTable (1258.31 KB)** in **72 ms** (**41.6% disk saved** after 5,000 overwrites + 5,000 tombstones).
 
 ### Go Microbenchmarks (`go test -run=^$ -bench=. -benchmem ./...`)
 
 | Benchmark | Sync / Config | Time / op | Percentiles | Memory / op | Allocs / op |
 | --- | --- | ---: | --- | ---: | ---: |
-| `BenchmarkDBPutSync-12` | `DisableSync: false` (`fsync`/write) | 715,053 ns/op | — | 145 B/op | 3 |
-| `BenchmarkDBPutBuffered-12` | `DisableSync: true` (4 MB MemTable) | 9,741 ns/op | — | 192 B/op | 3 |
-| `BenchmarkDBPutLatencyDuringFlushes/Buffered_WAL-12` | `DisableSync: true`, 32 KB limit | 54,302 ns/op | `p50`: 0 ns*, `p99`: 1,003,200 ns | 1,041 B/op | 3 |
-| `BenchmarkDBPutLatencyDuringFlushes/Sync_WAL-12` | `DisableSync: false`, 4 KB limit | 1,168,291 ns/op | `p50`: 1,087,500 ns, `p99`: 2,991,900 ns | 5,254 B/op | 6 |
-| `BenchmarkDBGetMemtable-12` | Active SkipList lookup | 409.0 ns/op | — | 0 B/op | 0 |
-| `BenchmarkDBGetSSTableHit-12` | `MemtableLimit: 64 KB`, uniform across all 10k keys | 17,649 ns/op | — | 2,456 B/op | 45 |
-| `BenchmarkDBGetSSTableMiss-12` | `MemtableLimit: 64 KB`, Bloom miss | 1,670 ns/op | — | 29 B/op | 0 |
-| `BenchmarkCompaction-12` | 4 × 2,000 entries (1 KB values), streaming merge | 93,193,107 ns/op | — | 27,747,075 B/op (`peak-heap`: 3,584,485 B/op) | 43,656 |
-| `BenchmarkBloomMayContain-12` | In-RAM Bloom check | 64.55 ns/op | — | 0 B/op | 0 |
-| `BenchmarkSkiplistPut-12` | Pure SkipList insert | 791.2 ns/op | — | 80 B/op | 2 |
-| `BenchmarkSkiplistGet-12` | Pure SkipList lookup | 587.9 ns/op | — | 0 B/op | 0 |
+| `BenchmarkDBPutSync-12` | `DisableSync: false` (`fsync`/write) | 1,111,304 ns/op | — | 145 B/op | 3 |
+| `BenchmarkDBPutBuffered-12` | `DisableSync: true` (4 MB MemTable) | 14,239 ns/op | — | 144 B/op | 3 |
+| `BenchmarkDBPutLatencyDuringFlushes/Buffered_WAL-12` | `DisableSync: true`, 32 KB limit | 78,986 ns/op | —* | 1,041 B/op | 3 |
+| `BenchmarkDBPutLatencyDuringFlushes/Sync_WAL-12` | `DisableSync: false`, 4 KB limit | 1,798,093 ns/op | `p50`: 1,352,900 ns, `p99`: 6,228,200 ns | 5,244 B/op | 6 |
+| `BenchmarkDBGetMemtable-12` | Active SkipList lookup | 611.8 ns/op | — | 0 B/op | 0 |
+| `BenchmarkDBGetSSTableHit-12` | `MemtableLimit: 64 KB`, uniform across all 10k keys | 21,012 ns/op | — | 2,456 B/op | 45 |
+| `BenchmarkDBGetSSTableMiss-12` | `MemtableLimit: 64 KB`, Bloom miss | 583.4 ns/op | — | 29 B/op | 0 |
+| `BenchmarkCompaction-12` | 4 × 2,000 entries (1 KB values), streaming merge | 97,035,350 ns/op | — | 27,748,060 B/op (`peak-heap`: 3,606,285 B/op) | 43,675 |
+| `BenchmarkBloomMayContain-12` | In-RAM Bloom check | 66.79 ns/op | — | 0 B/op | 0 |
+| `BenchmarkSkiplistPut-12` | Pure SkipList insert | 818.1 ns/op | — | 80 B/op | 2 |
+| `BenchmarkSkiplistGet-12` | Pure SkipList lookup | 548.8 ns/op | — | 0 B/op | 0 |
 
-*\*On Windows, Go's `time.Now()` resolution advances in sub-millisecond hardware timer ticks (~0.5–1 ms), so individual buffered `Put` operations faster than one tick resolve as `0 ns` at `p50`, while `p99` (`1.003 ms`) captures WAL-rotation `fsync` and background-flush backpressure spikes (measured across 21,272 operations and repeated rotations/flushes).*
+*\*Per-operation `p50`/`p99` percentiles for `Buffered_WAL` are omitted on Windows because Go's `time.Now()` clock tick granularity cannot resolve sub-millisecond operations without timer quantization artifacts.*
 
-### Why Demo vs. Microbenchmark SSTable Hit Latency Differs
+### Demo vs. Microbenchmark SSTable Hit Latency
 
-`BenchmarkDBGetSSTableHit-12` measured **17.6 µs/op** (`17,649 ns/op`) versus **13.8 µs/op** in `cmd/demo`:
-* `cmd/demo` sets `MemtableLimit = 256 KB` (4× larger SSTables) and reads `k_020000..k_039998` sequentially once each, so reads touch fewer SSTables with strong sequential page-cache locality while `[minKey, maxKey]` range checks prune the newer overwrite/delete tables in memory.
-* `BenchmarkDBGetSSTableHit` sets `MemtableLimit = 64 KB` across 10,000 keys (creating ~8 smaller, disjoint SSTables) and cycles uniformly across the entire keyspace from newest to oldest, scanning through more SSTable range/Bloom headers per older-table hit and spreading block reads across more table files.
+`BenchmarkDBGetSSTableHit-12` measured **21.0 µs/op** (`21,012 ns/op`) versus **18.9 µs/op** in `cmd/demo`. While the two runs differ in setup (`cmd/demo` uses `MemtableLimit = 256 KB` and sequentially reads `k_020000..k_039998`, whereas `BenchmarkDBGetSSTableHit` uses `MemtableLimit = 64 KB` and loops across all 10,000 keys), individual factors have not been isolated or measured, so the cause of the gap is not confirmed.
 
 ## Run Tests & Benchmarks
 
