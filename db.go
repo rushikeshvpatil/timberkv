@@ -61,6 +61,7 @@ type DB struct {
 	compactDone         chan struct{}
 	closed              bool
 	failedErr           error
+	flushErr            error
 	bgErr               error
 }
 
@@ -223,11 +224,28 @@ func (db *DB) applyMutation(key, value string, tombstone bool) error {
 	if db.closed {
 		return ErrDBClosed
 	}
+
+	// Cap MemTable growth when flushes keep failing by retrying flush before accepting more writes.
+	if db.flushErr != nil && db.memtable.Size() >= db.memtableLimit {
+		if err := db.flushLocked(); err != nil {
+			db.flushErr = err
+			return err
+		}
+		db.flushErr = nil
+	}
+
 	if err := db.wal.Append(key, value, tombstone); err != nil {
 		return err
 	}
 	db.memtable.Put(key, value, tombstone)
-	return db.maybeFlushLocked()
+
+	// The write is already accepted in WAL + MemTable; record flush errors instead of rejecting it.
+	if err := db.maybeFlushLocked(); err != nil {
+		db.flushErr = err
+	} else {
+		db.flushErr = nil
+	}
+	return nil
 }
 
 // Flush forces the current MemTable to disk as an SSTable and resets the WAL.
@@ -241,7 +259,11 @@ func (db *DB) Flush() error {
 	if db.closed {
 		return ErrDBClosed
 	}
-	return db.flushLocked()
+	if err := db.flushLocked(); err != nil {
+		return err
+	}
+	db.flushErr = nil
+	return nil
 }
 
 func (db *DB) maybeFlushLocked() error {
@@ -319,13 +341,16 @@ func (db *DB) Get(key string) (string, bool, error) {
 	return "", false, nil
 }
 
-// BackgroundError returns the first error encountered by background compaction, if any.
+// BackgroundError returns the first error encountered by background compaction or auto-flush, if any.
 func (db *DB) BackgroundError() error {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
 
 	if db.failedErr != nil {
 		return db.failedErr
+	}
+	if db.flushErr != nil {
+		return db.flushErr
 	}
 	return db.bgErr
 }
@@ -351,6 +376,9 @@ func (db *DB) Close() error {
 	defer db.mu.Unlock()
 
 	firstErr := db.failedErr
+	if firstErr == nil {
+		firstErr = db.flushErr
+	}
 	if firstErr == nil {
 		firstErr = db.bgErr
 	}

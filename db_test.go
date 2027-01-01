@@ -689,6 +689,89 @@ func TestDBDirectoryLockReleasedOnFailedOpen(t *testing.T) {
 	})
 }
 
+func TestDBFlushFailureSurfacedAndMemtableBounded(t *testing.T) {
+	dir := t.TempDir()
+	db, err := OpenDBWithOptions(dir, Options{MemtableLimit: 128, CompactionThreshold: -1, DisableSync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	errFlush := errors.New("injected flush sync failure")
+	db.mu.Lock()
+	db.ops.syncDir = func(string) error { return errFlush }
+	db.mu.Unlock()
+
+	// Write entries until the triggering Put pushes memtable >= 128 bytes and fails to flush.
+	accepted := make(map[string]string)
+	for i := 0; i < 20; i++ {
+		k := fmt.Sprintf("acc_%03d", i)
+		v := fmt.Sprintf("value_%03d_padding", i)
+		if err := db.Put(k, v); err != nil {
+			_ = db.Close()
+			t.Fatalf("Put(%s) should succeed when WAL+MemTable accepted it even if auto-flush failed: %v", k, err)
+		}
+		accepted[k] = v
+		if db.BackgroundError() != nil {
+			break
+		}
+	}
+
+	if err := db.BackgroundError(); !errors.Is(err, errFlush) {
+		_ = db.Close()
+		t.Fatalf("expected BackgroundError=%v after auto-flush failure, got %v", errFlush, err)
+	}
+
+	db.mu.RLock()
+	boundedSize := db.memtable.Size()
+	db.mu.RUnlock()
+
+	// While flushes keep failing, subsequent writes must be rejected and MemTable size must stay bounded.
+	for i := 0; i < 200; i++ {
+		k := fmt.Sprintf("rej_%03d", i)
+		if err := db.Put(k, "rejected_payload"); !errors.Is(err, errFlush) {
+			_ = db.Close()
+			t.Fatalf("Put(%s) while flush failing: expected errFlush, got %v", k, err)
+		}
+		if err := db.Delete("acc_000"); !errors.Is(err, errFlush) {
+			_ = db.Close()
+			t.Fatalf("Delete while flush failing: expected errFlush, got %v", err)
+		}
+	}
+
+	db.mu.RLock()
+	finalSize := db.memtable.Size()
+	db.mu.RUnlock()
+	if finalSize != boundedSize {
+		_ = db.Close()
+		t.Fatalf("memtable grew while flushes kept failing: %d -> %d", boundedSize, finalSize)
+	}
+
+	// Flush() and Close() must both surface the flush error.
+	if err := db.Flush(); !errors.Is(err, errFlush) {
+		_ = db.Close()
+		t.Fatalf("Flush() expected errFlush, got %v", err)
+	}
+	if err := db.Close(); !errors.Is(err, errFlush) {
+		t.Fatalf("Close() expected errFlush, got %v", err)
+	}
+
+	// Reopen with healthy disk: all accepted writes survive, rejected writes do not exist.
+	db2, err := OpenDBWithOptions(dir, Options{MemtableLimit: 128, CompactionThreshold: -1})
+	if err != nil {
+		t.Fatalf("reopen failed: %v", err)
+	}
+	defer db2.Close()
+
+	for k, want := range accepted {
+		if got, ok, err := db2.Get(k); err != nil || !ok || got != want {
+			t.Fatalf("accepted key %s: got (%q, %v, %v), want (%q, true, nil)", k, got, ok, err, want)
+		}
+	}
+	if v, ok, err := db2.Get("rej_000"); err != nil || ok {
+		t.Fatalf("rejected key rej_000 should not exist: (%q, %v, %v)", v, ok, err)
+	}
+}
+
 func TestDBGetSurfacesSSTableError(t *testing.T) {
 	dir := t.TempDir()
 	db, err := OpenDBWithOptions(dir, Options{CompactionThreshold: -1})

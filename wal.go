@@ -14,13 +14,30 @@ import (
 // [4B CRC32][4B KeyLen][4B ValLen][1B Tombstone]
 const walHeaderSize = 13
 
-// ErrCorruptWAL indicates a WAL record failed checksum verification.
-var ErrCorruptWAL = errors.New("wal: corrupt record checksum")
+var (
+	// ErrCorruptWAL indicates a WAL record failed checksum verification.
+	ErrCorruptWAL = errors.New("wal: corrupt record checksum")
+	// ErrWALFailed indicates the WAL entered a failed state after an unrecoverable
+	// truncation or fsync error and rejects all subsequent writes.
+	ErrWALFailed = errors.New("wal: write failed")
+)
+
+type walFile interface {
+	io.Reader
+	io.Writer
+	io.Seeker
+	Stat() (os.FileInfo, error)
+	Truncate(size int64) error
+	Sync() error
+	Close() error
+}
 
 // WAL is an append-only binary log that persists writes before they hit the MemTable.
 type WAL struct {
-	file *os.File
-	sync bool
+	file       walFile
+	sync       bool
+	goodOffset int64
+	writeErr   error
 }
 
 // OpenWAL opens an existing WAL file or creates a new one with fsync enabled on every write.
@@ -46,7 +63,8 @@ func OpenWALWithDirSync(path string, syncWrites bool, syncDir func(string) error
 	if err != nil {
 		return nil, err
 	}
-	if _, err := f.Seek(0, io.SeekEnd); err != nil {
+	w, err := newWALFromFile(f, syncWrites)
+	if err != nil {
 		_ = f.Close()
 		if created {
 			_ = os.Remove(path)
@@ -60,11 +78,31 @@ func OpenWALWithDirSync(path string, syncWrites bool, syncDir func(string) error
 			return nil, err
 		}
 	}
-	return &WAL{file: f, sync: syncWrites}, nil
+	return w, nil
+}
+
+func newWALFromFile(f walFile, syncWrites bool) (*WAL, error) {
+	endOffset, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
+		return nil, err
+	}
+	return &WAL{
+		file:       f,
+		sync:       syncWrites,
+		goodOffset: endOffset,
+	}, nil
 }
 
 // Append writes one mutation record to disk and fsyncs it when sync is enabled.
+// A failed or partial write is truncated back to the last good offset so later
+// writes do not follow torn bytes. If rollback truncation or fsync fails, all
+// subsequent writes are rejected; if fsync fails after a write to the OS page
+// cache, that record may or may not survive a restart.
 func (w *WAL) Append(key, value string, tombstone bool) error {
+	if w.writeErr != nil {
+		return w.writeErr
+	}
+
 	keyLen := len(key)
 	valLen := len(value)
 	buf := make([]byte, walHeaderSize+keyLen+valLen)
@@ -81,12 +119,27 @@ func (w *WAL) Append(key, value string, tombstone bool) error {
 	crc := crc32.ChecksumIEEE(buf[4:])
 	binary.LittleEndian.PutUint32(buf[0:4], crc)
 
-	if _, err := w.file.Write(buf); err != nil {
+	n, err := w.file.Write(buf)
+	if err == nil && n != len(buf) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		if truncErr := w.truncateTail(w.goodOffset); truncErr != nil {
+			w.writeErr = fmt.Errorf("%w: write failed (%w); rollback truncate failed (%w)", ErrWALFailed, err, truncErr)
+			return w.writeErr
+		}
 		return err
 	}
+
 	if w.sync {
-		return w.file.Sync()
+		if syncErr := w.file.Sync(); syncErr != nil {
+			// The write already hit the OS page cache; it may or may not survive restart.
+			w.writeErr = fmt.Errorf("%w: fsync failed: %w", ErrWALFailed, syncErr)
+			return w.writeErr
+		}
 	}
+
+	w.goodOffset += int64(len(buf))
 	return nil
 }
 
@@ -150,8 +203,11 @@ func (w *WAL) Replay(sl *Skiplist) error {
 
 		validOffset += walHeaderSize + payloadLen
 	}
-	_, err = w.file.Seek(0, io.SeekEnd)
-	return err
+	if _, err := w.file.Seek(0, io.SeekEnd); err != nil {
+		return err
+	}
+	w.goodOffset = validOffset
+	return nil
 }
 
 func (w *WAL) truncateTail(offset int64) error {
@@ -161,12 +217,23 @@ func (w *WAL) truncateTail(offset int64) error {
 	if _, err := w.file.Seek(0, io.SeekEnd); err != nil {
 		return err
 	}
-	return w.file.Sync()
+	if err := w.file.Sync(); err != nil {
+		return err
+	}
+	w.goodOffset = offset
+	return nil
 }
 
 // Reset clears the WAL after the MemTable has been safely flushed to an SSTable.
 func (w *WAL) Reset() error {
-	return w.truncateTail(0)
+	if w.writeErr != nil {
+		return w.writeErr
+	}
+	if err := w.truncateTail(0); err != nil {
+		w.writeErr = fmt.Errorf("%w: reset failed: %w", ErrWALFailed, err)
+		return w.writeErr
+	}
+	return nil
 }
 
 // Close closes the underlying WAL file handle.

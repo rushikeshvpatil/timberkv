@@ -186,3 +186,184 @@ func TestWALReset(t *testing.T) {
 		t.Fatalf("fresh_key mismatch: (%+v, ok=%v)", n, ok)
 	}
 }
+
+type failingWALFile struct {
+	*os.File
+	writeHook    func(p []byte) (int, error)
+	truncateHook func(size int64) error
+	syncHook     func() error
+}
+
+func (f *failingWALFile) Write(p []byte) (int, error) {
+	if f.writeHook != nil {
+		return f.writeHook(p)
+	}
+	return f.File.Write(p)
+}
+
+func (f *failingWALFile) Truncate(size int64) error {
+	if f.truncateHook != nil {
+		return f.truncateHook(size)
+	}
+	return f.File.Truncate(size)
+}
+
+func (f *failingWALFile) Sync() error {
+	if f.syncHook != nil {
+		return f.syncHook()
+	}
+	return f.File.Sync()
+}
+
+func TestWALAppendPartialAndFailedWriteRollback(t *testing.T) {
+	dir := t.TempDir()
+	walPath := filepath.Join(dir, "wal.log")
+
+	rawFile, err := os.OpenFile(walPath, os.O_CREATE|os.O_RDWR, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fw := &failingWALFile{File: rawFile}
+	w, err := newWALFromFile(fw, true)
+	if err != nil {
+		_ = rawFile.Close()
+		t.Fatal(err)
+	}
+
+	// 1. Write a clean record first and record its offset.
+	if err := w.Append("k1", "v1", false); err != nil {
+		_ = w.Close()
+		t.Fatal(err)
+	}
+	info1, err := rawFile.Stat()
+	if err != nil {
+		_ = w.Close()
+		t.Fatal(err)
+	}
+	goodSize := info1.Size()
+
+	// 2. Inject a partial write (writes 5 garbage bytes, then returns error).
+	errWrite := errors.New("injected partial write failure")
+	fw.writeHook = func(p []byte) (int, error) {
+		n, _ := rawFile.Write(p[:5])
+		return n, errWrite
+	}
+	if err := w.Append("k2", "v2_should_rollback", false); !errors.Is(err, errWrite) {
+		_ = w.Close()
+		t.Fatalf("expected injected write error, got %v", err)
+	}
+
+	// Partial bytes must have been truncated back to goodSize.
+	infoAfter, err := rawFile.Stat()
+	if err != nil {
+		_ = w.Close()
+		t.Fatal(err)
+	}
+	if infoAfter.Size() != goodSize {
+		_ = w.Close()
+		t.Fatalf("expected file truncated back to %d bytes, got %d", goodSize, infoAfter.Size())
+	}
+
+	// 3. Subsequent healthy Append must succeed cleanly right after goodSize.
+	fw.writeHook = nil
+	if err := w.Append("k3", "v3", false); err != nil {
+		_ = w.Close()
+		t.Fatalf("Append after rollback failed: %v", err)
+	}
+	_ = w.Close()
+
+	// Reopen and replay: k1 and k3 must recover without corruption; k2 must be absent.
+	w2, err := OpenWAL(walPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w2.Close()
+
+	sl := NewSkipList()
+	if err := w2.Replay(sl); err != nil {
+		t.Fatalf("Replay failed after partial write rollback: %v", err)
+	}
+	if n, ok := sl.Get("k1"); !ok || n.Value != "v1" {
+		t.Fatalf("k1 mismatch: (%+v, ok=%v)", n, ok)
+	}
+	if _, ok := sl.Get("k2"); ok {
+		t.Fatalf("rolled-back k2 should not exist")
+	}
+	if n, ok := sl.Get("k3"); !ok || n.Value != "v3" {
+		t.Fatalf("k3 mismatch: (%+v, ok=%v)", n, ok)
+	}
+}
+
+func TestWALAppendTruncateAndSyncFailuresRejectFurtherWrites(t *testing.T) {
+	t.Run("truncate failure during rollback rejects all further writes", func(t *testing.T) {
+		dir := t.TempDir()
+		walPath := filepath.Join(dir, "wal.log")
+		rawFile, err := os.OpenFile(walPath, os.O_CREATE|os.O_RDWR, 0644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fw := &failingWALFile{File: rawFile}
+		w, err := newWALFromFile(fw, true)
+		if err != nil {
+			_ = rawFile.Close()
+			t.Fatal(err)
+		}
+		defer w.Close()
+
+		if err := w.Append("k1", "v1", false); err != nil {
+			t.Fatal(err)
+		}
+
+		fw.writeHook = func(p []byte) (int, error) {
+			n, _ := rawFile.Write(p[:4])
+			return n, errors.New("write failed")
+		}
+		fw.truncateHook = func(int64) error {
+			return errors.New("truncate failed")
+		}
+
+		if err := w.Append("k2", "v2", false); !errors.Is(err, ErrWALFailed) {
+			t.Fatalf("expected ErrWALFailed when rollback truncate fails, got %v", err)
+		}
+
+		// Even after clearing hooks, all further writes must be rejected.
+		fw.writeHook = nil
+		fw.truncateHook = nil
+		if err := w.Append("k3", "v3", false); !errors.Is(err, ErrWALFailed) {
+			t.Fatalf("expected subsequent Append rejected with ErrWALFailed, got %v", err)
+		}
+	})
+
+	t.Run("fsync failure rejects all further writes", func(t *testing.T) {
+		dir := t.TempDir()
+		walPath := filepath.Join(dir, "wal.log")
+		rawFile, err := os.OpenFile(walPath, os.O_CREATE|os.O_RDWR, 0644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fw := &failingWALFile{File: rawFile}
+		w, err := newWALFromFile(fw, true)
+		if err != nil {
+			_ = rawFile.Close()
+			t.Fatal(err)
+		}
+		defer w.Close()
+
+		if err := w.Append("k1", "v1", false); err != nil {
+			t.Fatal(err)
+		}
+
+		fw.syncHook = func() error {
+			return errors.New("fsync EIO")
+		}
+		if err := w.Append("k2", "v2", false); !errors.Is(err, ErrWALFailed) {
+			t.Fatalf("expected ErrWALFailed on fsync failure, got %v", err)
+		}
+
+		// Even after clearing syncHook, further writes must still be rejected.
+		fw.syncHook = nil
+		if err := w.Append("k3", "v3", false); !errors.Is(err, ErrWALFailed) {
+			t.Fatalf("expected subsequent Append rejected with ErrWALFailed after fsync error, got %v", err)
+		}
+	})
+}
