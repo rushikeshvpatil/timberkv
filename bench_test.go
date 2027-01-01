@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -51,6 +52,53 @@ func BenchmarkDBPutBuffered(b *testing.B) {
 		}
 	}
 	b.StopTimer()
+}
+
+// BenchmarkDBPutLatencyDuringFlushes measures per-Put p50 and p99 latencies
+// while MemTables continuously rotate and flush in the background.
+func BenchmarkDBPutLatencyDuringFlushes(b *testing.B) {
+	run := func(b *testing.B, disableSync bool, memLimit int) {
+		db, err := OpenDBWithOptions(b.TempDir(), Options{
+			MemtableLimit:       memLimit,
+			CompactionThreshold: -1,
+			DisableSync:         disableSync,
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer db.Close()
+
+		keys := make([]string, b.N)
+		for i := 0; i < b.N; i++ {
+			keys[i] = fmt.Sprintf("lat_%08d", i)
+		}
+		val := strings.Repeat("p", 256)
+		latencies := make([]int64, b.N)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			t0 := time.Now()
+			if err := db.Put(keys[i], val); err != nil {
+				b.Fatal(err)
+			}
+			latencies[i] = time.Since(t0).Nanoseconds()
+		}
+		b.StopTimer()
+
+		slices.Sort(latencies)
+		p50Idx := (len(latencies) - 1) * 50 / 100
+		p99Idx := (len(latencies) - 1) * 99 / 100
+		b.ReportMetric(float64(latencies[p50Idx]), "p50-ns/op")
+		b.ReportMetric(float64(latencies[p99Idx]), "p99-ns/op")
+	}
+
+	b.Run("Buffered_WAL", func(b *testing.B) {
+		run(b, true, 32*1024)
+	})
+	b.Run("Sync_WAL", func(b *testing.B) {
+		run(b, false, 4*1024)
+	})
 }
 
 func BenchmarkDBGetMemtable(b *testing.B) {

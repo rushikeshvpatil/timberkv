@@ -1,3 +1,3 @@
 module github.com/rushikeshvpatil/timberkv
 
-go 1.27.5
+go 1.22.0
