@@ -12,6 +12,20 @@ import (
 
 const compactCommitFile = "compact.commit"
 
+type compactOps struct {
+	remove func(string) error
+	rename func(string, string) error
+	open   func(string, int) (*SSTable, error)
+}
+
+func defaultCompactOps() compactOps {
+	return compactOps{
+		remove: os.Remove,
+		rename: os.Rename,
+		open:   OpenSSTable,
+	}
+}
+
 type mergeCursor struct {
 	node *Node
 	rank int // higher rank = newer SSTable
@@ -99,12 +113,22 @@ func (db *DB) Compact() error {
 
 	// Snapshot the SSTables under a short read lock so concurrent Put/Get/Flush aren't stalled.
 	db.mu.RLock()
-	if db.closed || len(db.sstables) < 2 {
+	if db.failedErr != nil {
+		err := db.failedErr
+		db.mu.RUnlock()
+		return err
+	}
+	if db.closed {
+		db.mu.RUnlock()
+		return ErrDBClosed
+	}
+	if len(db.sstables) < 2 {
 		db.mu.RUnlock()
 		return nil
 	}
 	tables := make([]*SSTable, len(db.sstables))
 	copy(tables, db.sstables)
+	ops := db.ops
 	db.mu.RUnlock()
 
 	totalExpected := 0
@@ -135,8 +159,17 @@ func (db *DB) Compact() error {
 		targetName = ""
 		stageName = ""
 		stagePath = ""
-	} else if err := writer.Finish(); err != nil {
-		return err
+	} else {
+		if err := writer.Finish(); err != nil {
+			return err
+		}
+		// Validate the staged table opens cleanly before closing or removing old handles.
+		probe, err := ops.open(stagePath, targetID)
+		if err != nil {
+			_ = ops.remove(stagePath)
+			return err
+		}
+		_ = probe.Close()
 	}
 
 	oldNames := make([]string, len(tables))
@@ -148,7 +181,7 @@ func (db *DB) Compact() error {
 	commitPath := filepath.Join(db.dir, compactCommitFile)
 	if err := writeCommitMarker(commitPath, targetName, stageName, oldNames); err != nil {
 		if stagePath != "" {
-			_ = os.Remove(stagePath)
+			_ = ops.remove(stagePath)
 		}
 		return err
 	}
@@ -156,30 +189,48 @@ func (db *DB) Compact() error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
+	if db.failedErr != nil {
+		return db.failedErr
+	}
 	if db.closed {
 		return ErrDBClosed
 	}
 
-	// Close old SSTable file handles first so Windows permits deleting them.
+	// Windows requires closing old SSTable handles before removing or overwriting them.
 	closeSSTables(tables)
+
+	removedAny := false
 	for _, name := range oldNames {
-		if err := os.Remove(filepath.Join(db.dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+		oldPath := filepath.Join(db.dir, name)
+		if err := ops.remove(oldPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if !removedAny {
+				if recErr := db.restoreOldTablesLocked(tables, commitPath, stagePath, ops); recErr != nil {
+					return db.markFailedLocked(fmt.Errorf("remove failed (%w); rollback failed (%w)", err, recErr))
+				}
+				return err
+			}
+			return db.markFailedLocked(err)
 		}
+		removedAny = true
 	}
 
 	var compacted *SSTable
 	if targetName != "" {
-		if err := os.Rename(stagePath, targetPath); err != nil {
-			return err
+		if err := ops.rename(stagePath, targetPath); err != nil {
+			return db.markFailedLocked(err)
 		}
-		compacted, err = OpenSSTable(targetPath, targetID)
+		compacted, err = ops.open(targetPath, targetID)
 		if err != nil {
-			return err
+			return db.markFailedLocked(err)
 		}
 	}
 
-	_ = os.Remove(commitPath)
+	if err := ops.remove(commitPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if compacted != nil {
+			_ = compacted.Close()
+		}
+		return db.markFailedLocked(err)
+	}
 
 	// Replace the compacted prefix while preserving any newer SSTables flushed mid-merge.
 	remaining := db.sstables[len(tables):]
@@ -194,6 +245,40 @@ func (db *DB) Compact() error {
 		db.sstables = updated
 	}
 	return nil
+}
+
+func (db *DB) restoreOldTablesLocked(tables []*SSTable, commitPath, stagePath string, ops compactOps) error {
+	if err := ops.remove(commitPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if stagePath != "" {
+		if err := ops.remove(stagePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	reopened := make([]*SSTable, 0, len(tables))
+	for _, tbl := range tables {
+		sst, err := ops.open(tbl.path, tbl.id)
+		if err != nil {
+			closeSSTables(reopened)
+			return err
+		}
+		reopened = append(reopened, sst)
+	}
+	remaining := db.sstables[len(tables):]
+	updated := make([]*SSTable, 0, len(reopened)+len(remaining))
+	updated = append(updated, reopened...)
+	updated = append(updated, remaining...)
+	db.sstables = updated
+	return nil
+}
+
+func (db *DB) markFailedLocked(err error) error {
+	wrapped := fmt.Errorf("%w: %w", ErrDBFailed, err)
+	db.failedErr = wrapped
+	closeSSTables(db.sstables)
+	db.sstables = nil
+	return wrapped
 }
 
 func writeCommitMarker(commitPath, targetName, stageName string, oldNames []string) error {
@@ -232,6 +317,10 @@ func writeCommitMarker(commitPath, targetName, stageName string, oldNames []stri
 // recoverCompaction completes an interrupted committed compaction on startup so old
 // SSTables cannot resurrect deleted keys after a crash.
 func recoverCompaction(dir string) error {
+	return recoverCompactionWithOps(dir, defaultCompactOps())
+}
+
+func recoverCompactionWithOps(dir string, ops compactOps) error {
 	commitPath := filepath.Join(dir, compactCommitFile)
 	raw, err := os.ReadFile(commitPath)
 	if errors.Is(err, os.ErrNotExist) {
@@ -243,36 +332,46 @@ func recoverCompaction(dir string) error {
 
 	lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
 	if len(lines) < 2 {
-		return os.Remove(commitPath)
+		return fmt.Errorf("compaction: corrupt commit marker %s", commitPath)
 	}
 	targetName := lines[0]
 	stageName := lines[1]
 	oldNames := lines[2:]
 
-	if targetName == "" {
-		// All merged entries were tombstones: finish deleting the old SSTables.
+	removeOld := func() error {
 		for _, oldName := range oldNames {
-			if oldName != "" {
-				_ = os.Remove(filepath.Join(dir, oldName))
+			if oldName == "" {
+				continue
+			}
+			if err := ops.remove(filepath.Join(dir, oldName)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
 			}
 		}
-		return os.Remove(commitPath)
+		return nil
+	}
+
+	if targetName == "" {
+		// All merged entries were tombstones: finish deleting the old SSTables.
+		if err := removeOld(); err != nil {
+			return err
+		}
+		return ops.remove(commitPath)
 	}
 
 	stagePath := filepath.Join(dir, stageName)
 	targetPath := filepath.Join(dir, targetName)
 	// Only remove old files if the staged file hasn't already been promoted to targetName.
 	if _, err := os.Stat(stagePath); err == nil {
-		for _, oldName := range oldNames {
-			if oldName != "" {
-				_ = os.Remove(filepath.Join(dir, oldName))
-			}
-		}
-		if err := os.Rename(stagePath, targetPath); err != nil {
+		if err := removeOld(); err != nil {
 			return err
 		}
+		if err := ops.rename(stagePath, targetPath); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
-	return os.Remove(commitPath)
+	return ops.remove(commitPath)
 }
 
 func (db *DB) compactorLoop() {
@@ -287,7 +386,13 @@ func (db *DB) compactorLoop() {
 				return
 			default:
 			}
-			_ = db.Compact()
+			if err := db.Compact(); err != nil && !errors.Is(err, ErrDBClosed) {
+				db.mu.Lock()
+				if db.bgErr == nil {
+					db.bgErr = err
+				}
+				db.mu.Unlock()
+			}
 		}
 	}
 }

@@ -458,6 +458,217 @@ func TestCompactionRejectsCorruptDataBlock(t *testing.T) {
 	}
 }
 
+func TestCompactionRemoveFirstFileFailureRestoresHandles(t *testing.T) {
+	dir := t.TempDir()
+	db, err := OpenDBWithOptions(dir, Options{CompactionThreshold: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if err := db.Put("k1", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put("k2", "v2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	errInjected := errors.New("injected remove failure")
+	db.ops.remove = func(path string) error {
+		if strings.HasSuffix(path, "sst_000001.sst") {
+			return errInjected
+		}
+		return os.Remove(path)
+	}
+
+	if err := db.Compact(); !errors.Is(err, errInjected) {
+		t.Fatalf("expected injected remove error, got %v", err)
+	}
+
+	// Old handles must still be usable (not closed!) and reads must succeed.
+	if v, ok, err := db.Get("k1"); err != nil || !ok || v != "v1" {
+		t.Fatalf("Get(k1) after aborted remove: got (%q, %v, %v), want (\"v1\", true, nil)", v, ok, err)
+	}
+	if v, ok, err := db.Get("k2"); err != nil || !ok || v != "v2" {
+		t.Fatalf("Get(k2) after aborted remove: got (%q, %v, %v), want (\"v2\", true, nil)", v, ok, err)
+	}
+}
+
+func TestCompactionUnrecoverableFailuresMarkDBFailed(t *testing.T) {
+	errInjected := errors.New("injected failure")
+
+	setupTwoTables := func(t *testing.T) *DB {
+		t.Helper()
+		db, err := OpenDBWithOptions(t.TempDir(), Options{CompactionThreshold: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = db.Put("k1", "v1")
+		if err := db.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		_ = db.Put("k2", "v2")
+		if err := db.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+
+	assertDBFailed := func(t *testing.T, db *DB) {
+		t.Helper()
+		if _, _, err := db.Get("k1"); !errors.Is(err, ErrDBFailed) {
+			t.Fatalf("Get after failure: got %v, want ErrDBFailed", err)
+		}
+		if err := db.Put("k3", "v3"); !errors.Is(err, ErrDBFailed) {
+			t.Fatalf("Put after failure: got %v, want ErrDBFailed", err)
+		}
+		if err := db.Delete("k1"); !errors.Is(err, ErrDBFailed) {
+			t.Fatalf("Delete after failure: got %v, want ErrDBFailed", err)
+		}
+		if err := db.Flush(); !errors.Is(err, ErrDBFailed) {
+			t.Fatalf("Flush after failure: got %v, want ErrDBFailed", err)
+		}
+		if err := db.Compact(); !errors.Is(err, ErrDBFailed) {
+			t.Fatalf("Compact after failure: got %v, want ErrDBFailed", err)
+		}
+		if err := db.Close(); !errors.Is(err, ErrDBFailed) {
+			t.Fatalf("Close after failure: got %v, want ErrDBFailed", err)
+		}
+	}
+
+	t.Run("partial remove failure on second SSTable marks DB failed", func(t *testing.T) {
+		db := setupTwoTables(t)
+		db.ops.remove = func(path string) error {
+			if strings.HasSuffix(path, "sst_000002.sst") {
+				return errInjected
+			}
+			return os.Remove(path)
+		}
+		if err := db.Compact(); !errors.Is(err, errInjected) {
+			t.Fatalf("expected injected error, got %v", err)
+		}
+		assertDBFailed(t, db)
+	})
+
+	t.Run("rename failure marks DB failed", func(t *testing.T) {
+		db := setupTwoTables(t)
+		db.ops.rename = func(oldPath, newPath string) error {
+			if strings.HasSuffix(oldPath, ".compact") {
+				return errInjected
+			}
+			return os.Rename(oldPath, newPath)
+		}
+		if err := db.Compact(); !errors.Is(err, errInjected) {
+			t.Fatalf("expected injected error, got %v", err)
+		}
+		assertDBFailed(t, db)
+	})
+
+	t.Run("open failure on promoted SSTable marks DB failed", func(t *testing.T) {
+		db := setupTwoTables(t)
+		db.ops.open = func(path string, id int) (*SSTable, error) {
+			if strings.HasSuffix(path, "sst_000002.sst") {
+				return nil, errInjected
+			}
+			return OpenSSTable(path, id)
+		}
+		if err := db.Compact(); !errors.Is(err, errInjected) {
+			t.Fatalf("expected injected error, got %v", err)
+		}
+		assertDBFailed(t, db)
+	})
+}
+
+func TestCompactionBackgroundErrorSurfaced(t *testing.T) {
+	dir := t.TempDir()
+	db, err := OpenDBWithOptions(dir, Options{CompactionThreshold: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Put("a", "clean_value_one")
+	_ = db.Flush()
+	_ = db.Put("b", "clean_value_two")
+	_ = db.Flush()
+	_ = db.Close()
+
+	// Corrupt sst_000001.sst block payload so background compaction hits ErrCorruptSSTable.
+	sst1Path := filepath.Join(dir, "sst_000001.sst")
+	raw, err := os.ReadFile(sst1Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw[9+len("a")+2] ^= 0x01
+	if err := os.WriteFile(sst1Path, raw, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen with threshold 2: next Put flush triggers background compaction.
+	db2, err := OpenDBWithOptions(dir, Options{CompactionThreshold: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db2.Put("c", "trigger_flush"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db2.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if db2.BackgroundError() != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if err := db2.BackgroundError(); !errors.Is(err, ErrCorruptSSTable) {
+		_ = db2.Close()
+		t.Fatalf("expected BackgroundError ErrCorruptSSTable, got %v", err)
+	}
+	if err := db2.Close(); !errors.Is(err, ErrCorruptSSTable) {
+		t.Fatalf("expected Close to surface background compaction error, got %v", err)
+	}
+}
+
+func TestRecoverCompactionSurfacesRemoveError(t *testing.T) {
+	dir := t.TempDir()
+	s, err := WriteSSTable(filepath.Join(dir, "sst_000001.sst"), 1, []*Node{{Key: "k", Value: "v"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+
+	commitPath := filepath.Join(dir, compactCommitFile)
+	if err := writeCommitMarker(commitPath, "", "", []string{"sst_000001.sst"}); err != nil {
+		t.Fatal(err)
+	}
+
+	errInjected := errors.New("injected recovery remove failure")
+	ops := compactOps{
+		remove: func(path string) error {
+			if strings.HasSuffix(path, "sst_000001.sst") {
+				return errInjected
+			}
+			return os.Remove(path)
+		},
+		rename: os.Rename,
+	}
+
+	if err := recoverCompactionWithOps(dir, ops); !errors.Is(err, errInjected) {
+		t.Fatalf("expected recoverCompactionWithOps to surface remove error, got %v", err)
+	}
+	if _, err := os.Stat(commitPath); err != nil {
+		t.Fatalf("expected compact.commit preserved when recovery fails: %v", err)
+	}
+}
+
 func TestCompactionBloomSizedFromInputEntries(t *testing.T) {
 	dir := t.TempDir()
 	db, err := OpenDBWithOptions(dir, Options{MemtableLimit: 64 * 1024, CompactionThreshold: -1, DisableSync: true})

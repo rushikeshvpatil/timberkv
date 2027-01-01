@@ -19,6 +19,9 @@ const (
 // ErrDBClosed is returned when an operation is attempted on a closed DB.
 var ErrDBClosed = errors.New("timberkv: database is closed")
 
+// ErrDBFailed is returned when the database enters an unrecoverable error state.
+var ErrDBFailed = errors.New("timberkv: database failed")
+
 // Options configures DB thresholds and behavior.
 type Options struct {
 	// MemtableLimit is the byte size at which the MemTable flushes to an SSTable.
@@ -45,10 +48,13 @@ type DB struct {
 	wal                 *WAL
 	sstables            []*SSTable // ordered oldest -> newest
 	nextSSTID           int
+	ops                 compactOps
 	compactCh           chan struct{}
 	stopCompact         chan struct{}
 	compactDone         chan struct{}
 	closed              bool
+	failedErr           error
+	bgErr               error
 }
 
 // OpenDB opens (or creates) a timberkv database in dir using default options.
@@ -103,6 +109,7 @@ func OpenDBWithOptions(dir string, opts Options) (*DB, error) {
 		wal:                 wal,
 		sstables:            sstables,
 		nextSSTID:           nextID,
+		ops:                 defaultCompactOps(),
 		compactCh:           make(chan struct{}, 1),
 		stopCompact:         make(chan struct{}),
 		compactDone:         make(chan struct{}),
@@ -133,7 +140,9 @@ func loadSSTables(dir string) ([]*SSTable, int, error) {
 		if strings.HasSuffix(name, ".sst.tmp") ||
 			strings.HasSuffix(name, ".sst.compact") ||
 			name == compactCommitFile+".tmp" {
-			_ = os.Remove(fullPath)
+			if err := os.Remove(fullPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, 1, err
+			}
 			continue
 		}
 		if strings.HasPrefix(name, "sst_") && strings.HasSuffix(name, ".sst") {
@@ -187,6 +196,9 @@ func (db *DB) applyMutation(key, value string, tombstone bool) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
+	if db.failedErr != nil {
+		return db.failedErr
+	}
 	if db.closed {
 		return ErrDBClosed
 	}
@@ -202,6 +214,9 @@ func (db *DB) Flush() error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
+	if db.failedErr != nil {
+		return db.failedErr
+	}
 	if db.closed {
 		return ErrDBClosed
 	}
@@ -247,11 +262,14 @@ func (db *DB) flushLocked() error {
 }
 
 // Get retrieves the value for key by checking the MemTable first, then SSTables from newest to oldest.
-// It returns ErrDBClosed if the database is closed and surfaces any SSTable read error immediately.
+// It returns ErrDBClosed if the database is closed, ErrDBFailed if failed, or any SSTable read error.
 func (db *DB) Get(key string) (string, bool, error) {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
 
+	if db.failedErr != nil {
+		return "", false, db.failedErr
+	}
 	if db.closed {
 		return "", false, ErrDBClosed
 	}
@@ -280,6 +298,17 @@ func (db *DB) Get(key string) (string, bool, error) {
 	return "", false, nil
 }
 
+// BackgroundError returns the first error encountered by background compaction, if any.
+func (db *DB) BackgroundError() error {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+
+	if db.failedErr != nil {
+		return db.failedErr
+	}
+	return db.bgErr
+}
+
 // Close stops background compaction, waits for in-flight merges, and closes WAL and SSTable handles.
 func (db *DB) Close() error {
 	db.mu.Lock()
@@ -300,8 +329,11 @@ func (db *DB) Close() error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
-	var firstErr error
-	if err := db.wal.Close(); err != nil {
+	firstErr := db.failedErr
+	if firstErr == nil {
+		firstErr = db.bgErr
+	}
+	if err := db.wal.Close(); err != nil && firstErr == nil {
 		firstErr = err
 	}
 	for _, sst := range db.sstables {
@@ -309,5 +341,6 @@ func (db *DB) Close() error {
 			firstErr = err
 		}
 	}
+	db.sstables = nil
 	return firstErr
 }
