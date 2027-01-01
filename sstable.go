@@ -9,6 +9,7 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 )
 
@@ -61,10 +62,16 @@ type SSTableWriter struct {
 	lastKey    string
 	hasLastKey bool
 	closed     bool
+	syncDir    func(string) error
 }
 
 // NewSSTableWriter creates an incremental SSTable writer sized for expectedKeys.
 func NewSSTableWriter(path string, expectedKeys int) (*SSTableWriter, error) {
+	return NewSSTableWriterWithDirSync(path, expectedKeys, defaultSyncDir)
+}
+
+// NewSSTableWriterWithDirSync creates an incremental SSTable writer using syncDir after rename.
+func NewSSTableWriterWithDirSync(path string, expectedKeys int, syncDir func(string) error) (*SSTableWriter, error) {
 	tmpPath := path + ".tmp"
 	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 	if err != nil {
@@ -81,6 +88,7 @@ func NewSSTableWriter(path string, expectedKeys int) (*SSTableWriter, error) {
 		bw:      bufio.NewWriterSize(f, 64*1024),
 		bloom:   NewBloomFilter(expectedKeys, defaultBloomFPRate),
 		sparse:  make([]sstIndexEntry, 0, sparseCap),
+		syncDir: syncDir,
 	}, nil
 }
 
@@ -216,16 +224,27 @@ func (w *SSTableWriter) Finish() error {
 		_ = os.Remove(w.tmpPath)
 		return err
 	}
+	if w.syncDir != nil {
+		if err := w.syncDir(filepath.Dir(w.path)); err != nil {
+			_ = os.Remove(w.path)
+			return err
+		}
+	}
 	return nil
 }
 
 // WriteSSTable writes strictly sorted entries atomically to path (via a .tmp file + rename)
 // and returns the opened SSTable ready for reads.
 func WriteSSTable(path string, id int, entries []*Node) (*SSTable, error) {
+	return WriteSSTableWithDirSync(path, id, entries, defaultSyncDir)
+}
+
+// WriteSSTableWithDirSync writes sorted entries using syncDir after renaming to path.
+func WriteSSTableWithDirSync(path string, id int, entries []*Node, syncDir func(string) error) (*SSTable, error) {
 	if len(entries) == 0 {
 		return nil, errors.New("sstable: cannot write empty table")
 	}
-	w, err := NewSSTableWriter(path, len(entries))
+	w, err := NewSSTableWriterWithDirSync(path, len(entries), syncDir)
 	if err != nil {
 		return nil, err
 	}

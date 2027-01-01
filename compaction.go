@@ -13,16 +13,18 @@ import (
 const compactCommitFile = "compact.commit"
 
 type compactOps struct {
-	remove func(string) error
-	rename func(string, string) error
-	open   func(string, int) (*SSTable, error)
+	remove  func(string) error
+	rename  func(string, string) error
+	open    func(string, int) (*SSTable, error)
+	syncDir func(string) error
 }
 
 func defaultCompactOps() compactOps {
 	return compactOps{
-		remove: os.Remove,
-		rename: os.Rename,
-		open:   OpenSSTable,
+		remove:  os.Remove,
+		rename:  os.Rename,
+		open:    OpenSSTable,
+		syncDir: defaultSyncDir,
 	}
 }
 
@@ -142,7 +144,7 @@ func (db *DB) Compact() error {
 	stageName := targetName + ".compact"
 	stagePath := filepath.Join(db.dir, stageName)
 
-	writer, err := NewSSTableWriter(stagePath, totalExpected)
+	writer, err := NewSSTableWriterWithDirSync(stagePath, totalExpected, ops.syncDir)
 	if err != nil {
 		return err
 	}
@@ -179,7 +181,7 @@ func (db *DB) Compact() error {
 
 	// Write commit marker atomically before modifying any committed SSTable on disk.
 	commitPath := filepath.Join(db.dir, compactCommitFile)
-	if err := writeCommitMarker(commitPath, targetName, stageName, oldNames); err != nil {
+	if err := writeCommitMarkerWithDirSync(commitPath, targetName, stageName, oldNames, ops.syncDir); err != nil {
 		if stagePath != "" {
 			_ = ops.remove(stagePath)
 		}
@@ -213,11 +215,21 @@ func (db *DB) Compact() error {
 		}
 		removedAny = true
 	}
+	if ops.syncDir != nil {
+		if err := ops.syncDir(db.dir); err != nil {
+			return db.markFailedLocked(err)
+		}
+	}
 
 	var compacted *SSTable
 	if targetName != "" {
 		if err := ops.rename(stagePath, targetPath); err != nil {
 			return db.markFailedLocked(err)
+		}
+		if ops.syncDir != nil {
+			if err := ops.syncDir(db.dir); err != nil {
+				return db.markFailedLocked(err)
+			}
 		}
 		compacted, err = ops.open(targetPath, targetID)
 		if err != nil {
@@ -230,6 +242,14 @@ func (db *DB) Compact() error {
 			_ = compacted.Close()
 		}
 		return db.markFailedLocked(err)
+	}
+	if ops.syncDir != nil {
+		if err := ops.syncDir(db.dir); err != nil {
+			if compacted != nil {
+				_ = compacted.Close()
+			}
+			return db.markFailedLocked(err)
+		}
 	}
 
 	// Replace the compacted prefix while preserving any newer SSTables flushed mid-merge.
@@ -282,6 +302,10 @@ func (db *DB) markFailedLocked(err error) error {
 }
 
 func writeCommitMarker(commitPath, targetName, stageName string, oldNames []string) error {
+	return writeCommitMarkerWithDirSync(commitPath, targetName, stageName, oldNames, defaultSyncDir)
+}
+
+func writeCommitMarkerWithDirSync(commitPath, targetName, stageName string, oldNames []string, syncDir func(string) error) error {
 	var b strings.Builder
 	b.WriteString(targetName)
 	b.WriteByte('\n')
@@ -311,7 +335,17 @@ func writeCommitMarker(commitPath, targetName, stageName string, oldNames []stri
 		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, commitPath)
+	if err := os.Rename(tmp, commitPath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if syncDir != nil {
+		if err := syncDir(filepath.Dir(commitPath)); err != nil {
+			_ = os.Remove(commitPath)
+			return err
+		}
+	}
+	return nil
 }
 
 // recoverCompaction completes an interrupted committed compaction on startup so old
@@ -339,6 +373,7 @@ func recoverCompactionWithOps(dir string, ops compactOps) error {
 	oldNames := lines[2:]
 
 	removeOld := func() error {
+		removedAny := false
 		for _, oldName := range oldNames {
 			if oldName == "" {
 				continue
@@ -346,6 +381,10 @@ func recoverCompactionWithOps(dir string, ops compactOps) error {
 			if err := ops.remove(filepath.Join(dir, oldName)); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
+			removedAny = true
+		}
+		if removedAny && ops.syncDir != nil {
+			return ops.syncDir(dir)
 		}
 		return nil
 	}
@@ -355,7 +394,13 @@ func recoverCompactionWithOps(dir string, ops compactOps) error {
 		if err := removeOld(); err != nil {
 			return err
 		}
-		return ops.remove(commitPath)
+		if err := ops.remove(commitPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if ops.syncDir != nil {
+			return ops.syncDir(dir)
+		}
+		return nil
 	}
 
 	stagePath := filepath.Join(dir, stageName)
@@ -368,10 +413,21 @@ func recoverCompactionWithOps(dir string, ops compactOps) error {
 		if err := ops.rename(stagePath, targetPath); err != nil {
 			return err
 		}
+		if ops.syncDir != nil {
+			if err := ops.syncDir(dir); err != nil {
+				return err
+			}
+		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return ops.remove(commitPath)
+	if err := ops.remove(commitPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if ops.syncDir != nil {
+		return ops.syncDir(dir)
+	}
+	return nil
 }
 
 func (db *DB) compactorLoop() {

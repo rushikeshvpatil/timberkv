@@ -7,6 +7,7 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"path/filepath"
 )
 
 // walHeaderSize is the fixed 13-byte prefix of every WAL record:
@@ -29,6 +30,17 @@ func OpenWAL(path string) (*WAL, error) {
 
 // OpenWALWithSync opens or creates a WAL file, optionally skipping per-write fsync when syncWrites is false.
 func OpenWALWithSync(path string, syncWrites bool) (*WAL, error) {
+	return OpenWALWithDirSync(path, syncWrites, defaultSyncDir)
+}
+
+// OpenWALWithDirSync opens or creates a WAL file and calls syncDir if the file was newly created.
+func OpenWALWithDirSync(path string, syncWrites bool, syncDir func(string) error) (*WAL, error) {
+	_, statErr := os.Stat(path)
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return nil, statErr
+	}
+	created := errors.Is(statErr, os.ErrNotExist)
+
 	// Open without O_APPEND so Truncate succeeds on Windows; position cursor at EOF for writes.
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0644)
 	if err != nil {
@@ -36,7 +48,17 @@ func OpenWALWithSync(path string, syncWrites bool) (*WAL, error) {
 	}
 	if _, err := f.Seek(0, io.SeekEnd); err != nil {
 		_ = f.Close()
+		if created {
+			_ = os.Remove(path)
+		}
 		return nil, err
+	}
+	if created && syncDir != nil {
+		if err := syncDir(filepath.Dir(path)); err != nil {
+			_ = f.Close()
+			_ = os.Remove(path)
+			return nil, err
+		}
 	}
 	return &WAL{file: f, sync: syncWrites}, nil
 }

@@ -32,7 +32,7 @@ A persistent Log-Structured Merge-Tree (LSM-Tree) key-value storage engine writt
 ## Key Engineering Details
 
 * **SkipList MemTable (`skiplist.go`):** 32-level probabilistic SkipList tracking approximate byte size, in-place updates, and tombstone markers.
-* **Crash-Safe WAL (`wal.go`):** Binary records framed with a 4-byte `CRC32` checksum (`[4B CRC32][4B KeyLen][4B ValLen][1B Tombstone][Key][Value]`). Automatically truncates half-written crash tails on recovery and rejects corrupted records (`ErrCorruptWAL`). Supports per-write `fsync` (default) or OS page-cache buffered writes (`DisableSync: true`).
+* **WAL (`wal.go`):** Binary records framed with a 4-byte `CRC32` checksum (`[4B CRC32][4B KeyLen][4B ValLen][1B Tombstone][Key][Value]`). Truncates half-written crash tails on recovery and rejects corrupted records (`ErrCorruptWAL`). Supports per-write `file.Sync()` (default) or OS page-cache buffered writes (`DisableSync: true`). Note: Windows does not support `fsync` on directory handles, so directory metadata durability (WAL creation, SSTable renames, and unlinks) applies to Unix only.
 * **Immutable SSTables (`sstable.go`):** Written atomically via `.sst.tmp` + `Sync` + `Rename`. Reads use `os.File.ReadAt`, allowing concurrent `Get` calls under `sync.RWMutex` without shared cursor locks.
 * **Zero-Alloc Bloom Filters (`bloom.go`):** Double-hashing (FNV-1a + seeded FNV-1) sized for a 1% target false-positive rate (~10 bits/key), serialized inside each SSTable.
 * **Crash-Safe Background Compaction (`compaction.go`):** Streaming $O(N \log K)$ k-way min-heap merge (`container/heap`) over `SSTableIterator`s. Deduplicates overwritten keys, purges tombstones when merging from the oldest SSTable, runs merge I/O outside `db.mu`, and uses a 2-phase `compact.commit` marker so crashes mid-compaction cannot resurrect deleted keys.
@@ -82,7 +82,7 @@ Measured on Windows (`amd64`, 13th Gen Intel Core i5-13420H):
 
 | Operation | Throughput | Avg Latency | Notes |
 | --- | ---: | ---: | --- |
-| `Put` (`fsync` per write, 500 ops) | 101 ops/sec | 9.933 ms | Durable flush to disk on every mutation |
+| `Put` (`fsync` per write, 500 ops) | 101 ops/sec | 9.933 ms | Calls `file.Sync()` on every mutation (directory fsync is Unix-only) |
 | `Put` (WAL buffered, 20,000 ops) | 13,020 ops/sec | 76.8 µs | ~129x faster via OS page cache |
 | `Get` SSTable Hit (10,000 ops) | 10,287 ops/sec | 97.2 µs | Sparse index binary search + `ReadAt` block |
 | `Get` SSTable Miss (10,000 ops) | 73,708 ops/sec | 13.6 µs | Bloom filter skips disk reads (~7.2x faster than hits) |

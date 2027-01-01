@@ -745,7 +745,8 @@ func TestRecoverCompactionSurfacesRemoveError(t *testing.T) {
 			}
 			return os.Remove(path)
 		},
-		rename: os.Rename,
+		rename:  os.Rename,
+		syncDir: defaultSyncDir,
 	}
 
 	if err := recoverCompactionWithOps(dir, ops); !errors.Is(err, errInjected) {

@@ -37,7 +37,9 @@ type Options struct {
 	CompactionThreshold int
 
 	// DisableSync skips per-write fsync on the WAL (writes go to OS page cache).
-	// Increases throughput significantly at the cost of potential tail loss on power failure.
+	// Increases throughput at the cost of potential tail loss on sudden power failure.
+	// Note: directory entry fsync is a no-op on Windows, so full power-loss durability
+	// of directory metadata (creations, renames, unlinks) applies to Unix only.
 	DisableSync bool
 }
 
@@ -70,6 +72,10 @@ func OpenDB(dir string) (*DB, error) {
 // OpenDBWithOptions opens (or creates) a timberkv database in dir with custom options,
 // recovering interrupted compactions, loading SSTables, and replaying WAL records.
 func OpenDBWithOptions(dir string, opts Options) (*DB, error) {
+	return openDBWithOps(dir, opts, defaultCompactOps())
+}
+
+func openDBWithOps(dir string, opts Options, ops compactOps) (*DB, error) {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, err
 	}
@@ -89,7 +95,7 @@ func OpenDBWithOptions(dir string, opts Options) (*DB, error) {
 		return nil, err
 	}
 
-	if err := recoverCompaction(dir); err != nil {
+	if err := recoverCompactionWithOps(dir, ops); err != nil {
 		_ = lock.release()
 		return nil, err
 	}
@@ -100,7 +106,7 @@ func OpenDBWithOptions(dir string, opts Options) (*DB, error) {
 		return nil, err
 	}
 
-	wal, err := OpenWALWithSync(filepath.Join(dir, "wal.log"), !opts.DisableSync)
+	wal, err := OpenWALWithDirSync(filepath.Join(dir, "wal.log"), !opts.DisableSync, ops.syncDir)
 	if err != nil {
 		closeSSTables(sstables)
 		_ = lock.release()
@@ -124,7 +130,7 @@ func OpenDBWithOptions(dir string, opts Options) (*DB, error) {
 		wal:                 wal,
 		sstables:            sstables,
 		nextSSTID:           nextID,
-		ops:                 defaultCompactOps(),
+		ops:                 ops,
 		compactCh:           make(chan struct{}, 1),
 		stopCompact:         make(chan struct{}),
 		compactDone:         make(chan struct{}),
@@ -253,7 +259,7 @@ func (db *DB) flushLocked() error {
 
 	id := db.nextSSTID
 	sstPath := filepath.Join(db.dir, fmt.Sprintf("sst_%06d.sst", id))
-	sst, err := WriteSSTable(sstPath, id, entries)
+	sst, err := WriteSSTableWithDirSync(sstPath, id, entries, db.ops.syncDir)
 	if err != nil {
 		return err
 	}
@@ -261,7 +267,7 @@ func (db *DB) flushLocked() error {
 	db.sstables = append(db.sstables, sst)
 	db.nextSSTID++
 
-	// Reset MemTable and WAL only after the new SSTable is durably synced on disk.
+	// Reset MemTable and WAL only after the new SSTable is synced (and dir-synced on Unix).
 	db.memtable = NewSkipList()
 	if err := db.wal.Reset(); err != nil {
 		return err
