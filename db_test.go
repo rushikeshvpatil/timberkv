@@ -255,6 +255,12 @@ func TestDBConcurrentReadWrite(t *testing.T) {
 	}
 }
 
+func sstableCount(db *DB) int {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	return len(db.sstables)
+}
+
 func TestDBFlushAndMultiSSTableReads(t *testing.T) {
 	dir := t.TempDir()
 	db, err := OpenDBWithOptions(dir, Options{MemtableLimit: 256, CompactionThreshold: -1})
@@ -268,8 +274,8 @@ func TestDBFlushAndMultiSSTableReads(t *testing.T) {
 			t.Fatalf("Put %d failed: %v", i, err)
 		}
 	}
-	if len(db.sstables) < 5 {
-		t.Fatalf("expected multiple SSTables to be flushed, got %d", len(db.sstables))
+	if sstableCount(db) < 5 {
+		t.Fatalf("expected multiple SSTables to be flushed, got %d", sstableCount(db))
 	}
 
 	// Overwrite subset and leave latest mutations inside active MemTable + WAL
@@ -343,8 +349,8 @@ func TestDBTombstoneShadowsOlderSSTables(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if len(db.sstables) != 3 {
-		t.Fatalf("expected 3 SSTables, got %d", len(db.sstables))
+	if sstableCount(db) != 3 {
+		t.Fatalf("expected 3 SSTables, got %d", sstableCount(db))
 	}
 	if val, ok, err := db.Get("target"); err != nil || ok {
 		t.Fatalf("expected tombstone in newest SSTable to hide older values, got (%q, %v, %v)", val, ok, err)
@@ -385,8 +391,11 @@ func TestDBTempFileCleanupOnOpen(t *testing.T) {
 	if _, err := os.Stat(tmpLeftover); !os.IsNotExist(err) {
 		t.Fatalf("expected leftover .sst.tmp to be removed on open")
 	}
-	if db.nextSSTID != 1 {
-		t.Fatalf("expected nextSSTID=1 after ignoring .tmp file, got %d", db.nextSSTID)
+	db.mu.RLock()
+	nextID := db.nextSSTID
+	db.mu.RUnlock()
+	if nextID != 1 {
+		t.Fatalf("expected nextSSTID=1 after ignoring .tmp file, got %d", nextID)
 	}
 }
 
@@ -442,7 +451,7 @@ func TestDBRandomizedOracleWithFlushes(t *testing.T) {
 		}
 	}
 
-	if len(db.sstables) == 0 {
+	if sstableCount(db) == 0 {
 		t.Fatalf("expected flushes during oracle test, got 0 SSTables")
 	}
 
@@ -509,7 +518,7 @@ func TestDBConcurrentReadsAndFlushes(t *testing.T) {
 	for err := range errCh {
 		t.Fatalf("concurrent write/flush/read error: %v", err)
 	}
-	if len(db.sstables) == 0 {
+	if sstableCount(db) == 0 {
 		t.Fatalf("expected concurrent writes to trigger SSTable flushes")
 	}
 

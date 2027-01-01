@@ -66,7 +66,7 @@ func TestCompactionMergesRemovesDuplicatesAndDropsTombstones(t *testing.T) {
 		t.Fatalf("Compact failed: %v", err)
 	}
 
-	if got := len(db.sstables); got != 1 {
+	if got := sstableCount(db); got != 1 {
 		t.Fatalf("expected 1 SSTable in memory after compaction, got %d", got)
 	}
 	if files := countSSTFiles(t, dir); len(files) != 1 {
@@ -74,7 +74,10 @@ func TestCompactionMergesRemovesDuplicatesAndDropsTombstones(t *testing.T) {
 	}
 
 	// Verify physical entries in compacted SSTable contain ONLY live deduplicated keys
-	entries, err := db.sstables[0].Entries()
+	db.mu.RLock()
+	sst0 := db.sstables[0]
+	db.mu.RUnlock()
+	entries, err := sst0.Entries()
 	if err != nil {
 		t.Fatalf("Entries failed: %v", err)
 	}
@@ -132,8 +135,8 @@ func TestCompactionAllTombstonesProducesZeroSSTables(t *testing.T) {
 	if err := db.Compact(); err != nil {
 		t.Fatalf("Compact failed: %v", err)
 	}
-	if len(db.sstables) != 0 {
-		t.Fatalf("expected 0 SSTables after all-tombstone compaction, got %d", len(db.sstables))
+	if cnt := sstableCount(db); cnt != 0 {
+		t.Fatalf("expected 0 SSTables after all-tombstone compaction, got %d", cnt)
 	}
 	if files := countSSTFiles(t, dir); len(files) != 0 {
 		t.Fatalf("expected 0 .sst files on disk, got %v", files)
@@ -464,60 +467,109 @@ func TestCompactionRemoveFirstFileFailureRestoresHandles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
 
-	if err := db.Put("k1", "v1"); err != nil {
+	if err := db.Put("k1", "stale"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put("dead", "should_stay_deleted"); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put("k1", "v1"); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Put("k2", "v2"); err != nil {
 		t.Fatal(err)
 	}
+	if err := db.Delete("dead"); err != nil {
+		t.Fatal(err)
+	}
 	if err := db.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	// Acknowledged write in active MemTable/WAL.
+	if err := db.Put("in_mem", "mem_val"); err != nil {
 		t.Fatal(err)
 	}
 
 	errInjected := errors.New("injected remove failure")
+	db.mu.Lock()
 	db.ops.remove = func(path string) error {
 		if strings.HasSuffix(path, "sst_000001.sst") {
 			return errInjected
 		}
 		return os.Remove(path)
 	}
+	db.mu.Unlock()
 
 	if err := db.Compact(); !errors.Is(err, errInjected) {
+		_ = db.Close()
 		t.Fatalf("expected injected remove error, got %v", err)
 	}
 
 	// Old handles must still be usable (not closed!) and reads must succeed.
 	if v, ok, err := db.Get("k1"); err != nil || !ok || v != "v1" {
+		_ = db.Close()
 		t.Fatalf("Get(k1) after aborted remove: got (%q, %v, %v), want (\"v1\", true, nil)", v, ok, err)
 	}
 	if v, ok, err := db.Get("k2"); err != nil || !ok || v != "v2" {
+		_ = db.Close()
 		t.Fatalf("Get(k2) after aborted remove: got (%q, %v, %v), want (\"v2\", true, nil)", v, ok, err)
+	}
+	if v, ok, err := db.Get("dead"); err != nil || ok {
+		_ = db.Close()
+		t.Fatalf("deleted key resurrected after aborted remove: (%q, %v, %v)", v, ok, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close after aborted remove failed: %v", err)
+	}
+
+	// Reopen and verify all acknowledged writes persist and deleted key stays deleted.
+	db2, err := OpenDBWithOptions(dir, Options{CompactionThreshold: -1})
+	if err != nil {
+		t.Fatalf("reopen failed: %v", err)
+	}
+	defer db2.Close()
+
+	for k, want := range map[string]string{"k1": "v1", "k2": "v2", "in_mem": "mem_val"} {
+		if got, ok, err := db2.Get(k); err != nil || !ok || got != want {
+			t.Fatalf("after reopen %s: got (%q, %v, %v), want (%q, true, nil)", k, got, ok, err, want)
+		}
+	}
+	if v, ok, err := db2.Get("dead"); err != nil || ok {
+		t.Fatalf("after reopen deleted key resurrected: (%q, %v, %v)", v, ok, err)
 	}
 }
 
 func TestCompactionUnrecoverableFailuresMarkDBFailed(t *testing.T) {
 	errInjected := errors.New("injected failure")
 
-	setupTwoTables := func(t *testing.T) *DB {
+	setupTables := func(t *testing.T) (string, *DB) {
 		t.Helper()
-		db, err := OpenDBWithOptions(t.TempDir(), Options{CompactionThreshold: -1})
+		dir := t.TempDir()
+		db, err := OpenDBWithOptions(dir, Options{CompactionThreshold: -1})
 		if err != nil {
 			t.Fatal(err)
 		}
-		_ = db.Put("k1", "v1")
+		_ = db.Put("k1", "old_v1")
+		_ = db.Put("dead", "stale_dead")
+		_ = db.Put("keep1", "v1")
 		if err := db.Flush(); err != nil {
 			t.Fatal(err)
 		}
-		_ = db.Put("k2", "v2")
+		_ = db.Put("k1", "new_v1")
+		_ = db.Delete("dead")
+		_ = db.Put("keep2", "v2")
 		if err := db.Flush(); err != nil {
 			t.Fatal(err)
 		}
-		return db
+		// Leave an acknowledged write in the active WAL + MemTable too.
+		if err := db.Put("in_mem", "mem_val"); err != nil {
+			t.Fatal(err)
+		}
+		return dir, db
 	}
 
 	assertDBFailed := func(t *testing.T, db *DB) {
@@ -542,46 +594,81 @@ func TestCompactionUnrecoverableFailuresMarkDBFailed(t *testing.T) {
 		}
 	}
 
+	verifyReopenedState := func(t *testing.T, dir string) {
+		t.Helper()
+		db2, err := OpenDBWithOptions(dir, Options{CompactionThreshold: -1})
+		if err != nil {
+			t.Fatalf("reopen after failure failed: %v", err)
+		}
+		defer db2.Close()
+
+		for k, want := range map[string]string{
+			"k1":     "new_v1",
+			"keep1":  "v1",
+			"keep2":  "v2",
+			"in_mem": "mem_val",
+		} {
+			if got, ok, err := db2.Get(k); err != nil || !ok || got != want {
+				t.Fatalf("after reopen %s: got (%q, %v, %v), want (%q, true, nil)", k, got, ok, err, want)
+			}
+		}
+		if v, ok, err := db2.Get("dead"); err != nil || ok {
+			t.Fatalf("after reopen deleted key resurrected: (%q, %v, %v)", v, ok, err)
+		}
+		if _, ok, err := db2.Get("k3"); err != nil || ok {
+			t.Fatalf("rejected Put(k3) after failure must not exist: (ok=%v, err=%v)", ok, err)
+		}
+	}
+
 	t.Run("partial remove failure on second SSTable marks DB failed", func(t *testing.T) {
-		db := setupTwoTables(t)
+		dir, db := setupTables(t)
+		db.mu.Lock()
 		db.ops.remove = func(path string) error {
 			if strings.HasSuffix(path, "sst_000002.sst") {
 				return errInjected
 			}
 			return os.Remove(path)
 		}
+		db.mu.Unlock()
 		if err := db.Compact(); !errors.Is(err, errInjected) {
 			t.Fatalf("expected injected error, got %v", err)
 		}
 		assertDBFailed(t, db)
+		verifyReopenedState(t, dir)
 	})
 
 	t.Run("rename failure marks DB failed", func(t *testing.T) {
-		db := setupTwoTables(t)
+		dir, db := setupTables(t)
+		db.mu.Lock()
 		db.ops.rename = func(oldPath, newPath string) error {
 			if strings.HasSuffix(oldPath, ".compact") {
 				return errInjected
 			}
 			return os.Rename(oldPath, newPath)
 		}
+		db.mu.Unlock()
 		if err := db.Compact(); !errors.Is(err, errInjected) {
 			t.Fatalf("expected injected error, got %v", err)
 		}
 		assertDBFailed(t, db)
+		verifyReopenedState(t, dir)
 	})
 
 	t.Run("open failure on promoted SSTable marks DB failed", func(t *testing.T) {
-		db := setupTwoTables(t)
+		dir, db := setupTables(t)
+		db.mu.Lock()
 		db.ops.open = func(path string, id int) (*SSTable, error) {
 			if strings.HasSuffix(path, "sst_000002.sst") {
 				return nil, errInjected
 			}
 			return OpenSSTable(path, id)
 		}
+		db.mu.Unlock()
 		if err := db.Compact(); !errors.Is(err, errInjected) {
 			t.Fatalf("expected injected error, got %v", err)
 		}
 		assertDBFailed(t, db)
+		verifyReopenedState(t, dir)
 	})
 }
 
@@ -667,6 +754,16 @@ func TestRecoverCompactionSurfacesRemoveError(t *testing.T) {
 	if _, err := os.Stat(commitPath); err != nil {
 		t.Fatalf("expected compact.commit preserved when recovery fails: %v", err)
 	}
+
+	// Reopen DB once disk is healthy: recovery must complete and deleted key must stay gone.
+	db, err := OpenDB(dir)
+	if err != nil {
+		t.Fatalf("OpenDB recovery retry failed: %v", err)
+	}
+	defer db.Close()
+	if v, ok, err := db.Get("k"); err != nil || ok {
+		t.Fatalf("expected tombstoned key k to stay deleted after recovery, got (%q, %v, %v)", v, ok, err)
+	}
 }
 
 func TestCompactionBloomSizedFromInputEntries(t *testing.T) {
@@ -695,10 +792,12 @@ func TestCompactionBloomSizedFromInputEntries(t *testing.T) {
 	}
 	defer db.Close()
 
-	if len(db.sstables) != 1 {
-		t.Fatalf("expected 1 SSTable, got %d", len(db.sstables))
+	if sstableCount(db) != 1 {
+		t.Fatalf("expected 1 SSTable, got %d", sstableCount(db))
 	}
+	db.mu.RLock()
 	compacted := db.sstables[0]
+	db.mu.RUnlock()
 	// 1,500 keys at 1% FP needs ~14,378 bits (~1,800 bytes); verify Bloom isn't tiny.
 	if compacted.bloom.m < 10000 {
 		t.Fatalf("compacted Bloom filter too small (m=%d); expected sized from %d input entries",
