@@ -247,33 +247,37 @@ func (db *DB) flushLocked() error {
 }
 
 // Get retrieves the value for key by checking the MemTable first, then SSTables from newest to oldest.
-func (db *DB) Get(key string) (string, bool) {
+// It returns ErrDBClosed if the database is closed and surfaces any SSTable read error immediately.
+func (db *DB) Get(key string) (string, bool, error) {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
 
 	if db.closed {
-		return "", false
+		return "", false, ErrDBClosed
 	}
 
 	if node, ok := db.memtable.Get(key); ok {
 		if node.Tombstone {
-			return "", false
+			return "", false, nil
 		}
-		return node.Value, true
+		return node.Value, true, nil
 	}
 
 	for i := len(db.sstables) - 1; i >= 0; i-- {
 		node, ok, err := db.sstables[i].Get(key)
-		if err != nil || !ok {
+		if err != nil {
+			return "", false, err
+		}
+		if !ok {
 			continue
 		}
 		if node.Tombstone {
-			return "", false
+			return "", false, nil
 		}
-		return node.Value, true
+		return node.Value, true, nil
 	}
 
-	return "", false
+	return "", false, nil
 }
 
 // Close stops background compaction, waits for in-flight merges, and closes WAL and SSTable handles.

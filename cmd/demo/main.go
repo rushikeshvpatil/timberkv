@@ -86,8 +86,8 @@ func runMainWorkload(dir string) {
 	start = time.Now()
 	for i := 0; i < readOps; i++ {
 		k := fmt.Sprintf("k_%06d", (10000+i)*2)
-		if _, ok := db.Get(k); !ok {
-			panic("expected key missing: " + k)
+		if _, ok, err := db.Get(k); err != nil || !ok {
+			panic(fmt.Sprintf("expected key %s failed: ok=%v err=%v", k, ok, err))
 		}
 	}
 	printStats(fmt.Sprintf("Get SSTable Hit (%d ops)", readOps), readOps, time.Since(start))
@@ -96,8 +96,8 @@ func runMainWorkload(dir string) {
 	start = time.Now()
 	for i := 0; i < readOps; i++ {
 		k := fmt.Sprintf("k_%06d", i*2+1)
-		if _, ok := db.Get(k); ok {
-			panic("unexpected hit: " + k)
+		if _, ok, err := db.Get(k); err != nil || ok {
+			panic(fmt.Sprintf("unexpected hit/err for %s: ok=%v err=%v", k, ok, err))
 		}
 	}
 	printStats(fmt.Sprintf("Get SSTable Miss / Bloom (%d ops)", readOps), readOps, time.Since(start))
@@ -124,11 +124,11 @@ func runMainWorkload(dir string) {
 	}
 	defer db2.Close()
 
-	if v, ok := db2.Get("k_000000"); !ok || v != val+"_v2" {
-		panic("overwrite verification failed after reopen")
+	if v, ok, err := db2.Get("k_000000"); err != nil || !ok || v != val+"_v2" {
+		panic(fmt.Sprintf("overwrite verification failed after reopen: ok=%v err=%v", ok, err))
 	}
-	if _, ok := db2.Get("k_010000"); ok {
-		panic("tombstone verification failed after reopen")
+	if _, ok, err := db2.Get("k_010000"); err != nil || ok {
+		panic(fmt.Sprintf("tombstone verification failed after reopen: ok=%v err=%v", ok, err))
 	}
 	fmt.Println("Recovery check after reopen: PASS")
 }

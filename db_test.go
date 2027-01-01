@@ -18,48 +18,48 @@ func TestDBCRUD(t *testing.T) {
 	defer db.Close()
 
 	// Missing key lookup
-	if val, ok := db.Get("nope"); ok || val != "" {
-		t.Fatalf("expected missing key, got (%q, %v)", val, ok)
+	if val, ok, err := db.Get("nope"); err != nil || ok || val != "" {
+		t.Fatalf("expected missing key, got (%q, %v, %v)", val, ok, err)
 	}
 
 	// Put + Get
 	if err := db.Put("name", "timberkv"); err != nil {
 		t.Fatalf("Put failed: %v", err)
 	}
-	if val, ok := db.Get("name"); !ok || val != "timberkv" {
-		t.Fatalf("Get name: got (%q, %v), want (\"timberkv\", true)", val, ok)
+	if val, ok, err := db.Get("name"); err != nil || !ok || val != "timberkv" {
+		t.Fatalf("Get name: got (%q, %v, %v), want (\"timberkv\", true, nil)", val, ok, err)
 	}
 
 	// Overwrite
 	if err := db.Put("name", "v2"); err != nil {
 		t.Fatalf("overwrite Put failed: %v", err)
 	}
-	if val, ok := db.Get("name"); !ok || val != "v2" {
-		t.Fatalf("Get name after overwrite: got (%q, %v), want (\"v2\", true)", val, ok)
+	if val, ok, err := db.Get("name"); err != nil || !ok || val != "v2" {
+		t.Fatalf("Get name after overwrite: got (%q, %v, %v), want (\"v2\", true, nil)", val, ok, err)
 	}
 
 	// Empty string value (must be distinct from missing/deleted)
 	if err := db.Put("empty_val", ""); err != nil {
 		t.Fatalf("Put empty value failed: %v", err)
 	}
-	if val, ok := db.Get("empty_val"); !ok || val != "" {
-		t.Fatalf("Get empty_val: got (%q, %v), want (\"\", true)", val, ok)
+	if val, ok, err := db.Get("empty_val"); err != nil || !ok || val != "" {
+		t.Fatalf("Get empty_val: got (%q, %v, %v), want (\"\", true, nil)", val, ok, err)
 	}
 
 	// Delete + verify hidden from Get
 	if err := db.Delete("name"); err != nil {
 		t.Fatalf("Delete failed: %v", err)
 	}
-	if val, ok := db.Get("name"); ok || val != "" {
-		t.Fatalf("Get deleted key: got (%q, %v), want (\"\", false)", val, ok)
+	if val, ok, err := db.Get("name"); err != nil || ok || val != "" {
+		t.Fatalf("Get deleted key: got (%q, %v, %v), want (\"\", false, nil)", val, ok, err)
 	}
 
 	// Reinsert deleted key
 	if err := db.Put("name", "reborn"); err != nil {
 		t.Fatalf("reinsert Put failed: %v", err)
 	}
-	if val, ok := db.Get("name"); !ok || val != "reborn" {
-		t.Fatalf("Get reborn key: got (%q, %v), want (\"reborn\", true)", val, ok)
+	if val, ok, err := db.Get("name"); err != nil || !ok || val != "reborn" {
+		t.Fatalf("Get reborn key: got (%q, %v, %v), want (\"reborn\", true, nil)", val, ok, err)
 	}
 }
 
@@ -101,7 +101,10 @@ func TestDBCrashRecoveryReopen(t *testing.T) {
 
 	for i := 0; i < total; i++ {
 		key := fmt.Sprintf("k_%04d", i)
-		val, ok := reopened.Get(key)
+		val, ok, err := reopened.Get(key)
+		if err != nil {
+			t.Fatalf("key %s Get error: %v", key, err)
+		}
 		if i%5 == 0 {
 			if ok {
 				t.Fatalf("key %s should stay deleted after reopen, got %q", key, val)
@@ -150,19 +153,19 @@ func TestDBRecoveryAfterTornWAL(t *testing.T) {
 	}
 	defer db2.Close()
 
-	if val, ok := db2.Get("alpha"); !ok || val != "1" {
-		t.Fatalf("alpha mismatch: (%q, %v)", val, ok)
+	if val, ok, err := db2.Get("alpha"); err != nil || !ok || val != "1" {
+		t.Fatalf("alpha mismatch: (%q, %v, %v)", val, ok, err)
 	}
-	if val, ok := db2.Get("beta"); !ok || val != "2" {
-		t.Fatalf("beta mismatch: (%q, %v)", val, ok)
+	if val, ok, err := db2.Get("beta"); err != nil || !ok || val != "2" {
+		t.Fatalf("beta mismatch: (%q, %v, %v)", val, ok, err)
 	}
 
 	// Subsequent writes must still persist cleanly after tail truncation
 	if err := db2.Put("gamma", "3"); err != nil {
 		t.Fatalf("Put after torn recovery failed: %v", err)
 	}
-	if val, ok := db2.Get("gamma"); !ok || val != "3" {
-		t.Fatalf("gamma mismatch: (%q, %v)", val, ok)
+	if val, ok, err := db2.Get("gamma"); err != nil || !ok || val != "3" {
+		t.Fatalf("gamma mismatch: (%q, %v, %v)", val, ok, err)
 	}
 }
 
@@ -188,8 +191,8 @@ func TestDBClosedBehavior(t *testing.T) {
 	if err := db.Delete("k"); !errors.Is(err, ErrDBClosed) {
 		t.Fatalf("Delete after Close: got %v, want ErrDBClosed", err)
 	}
-	if val, ok := db.Get("k"); ok || val != "" {
-		t.Fatalf("Get after Close: got (%q, %v), want (\"\", false)", val, ok)
+	if val, ok, err := db.Get("k"); !errors.Is(err, ErrDBClosed) || ok || val != "" {
+		t.Fatalf("Get after Close: got (%q, %v, %v), want (\"\", false, ErrDBClosed)", val, ok, err)
 	}
 }
 
@@ -226,7 +229,10 @@ func TestDBConcurrentReadWrite(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 			for i := 0; i < opsPerWriter; i++ {
-				db.Get(fmt.Sprintf("w%d_k%d", id%writers, i))
+				if _, _, err := db.Get(fmt.Sprintf("w%d_k%d", id%writers, i)); err != nil {
+					errCh <- err
+					return
+				}
 			}
 		}(r)
 	}
@@ -235,15 +241,15 @@ func TestDBConcurrentReadWrite(t *testing.T) {
 	close(errCh)
 
 	for err := range errCh {
-		t.Fatalf("concurrent Put error: %v", err)
+		t.Fatalf("concurrent Put/Get error: %v", err)
 	}
 
 	for w := 0; w < writers; w++ {
 		for i := 0; i < opsPerWriter; i++ {
 			key := fmt.Sprintf("w%d_k%d", w, i)
 			want := fmt.Sprintf("val_%d_%d", w, i)
-			if got, ok := db.Get(key); !ok || got != want {
-				t.Fatalf("key %s: got (%q, %v), want (%q, true)", key, got, ok, want)
+			if got, ok, err := db.Get(key); err != nil || !ok || got != want {
+				t.Fatalf("key %s: got (%q, %v, %v), want (%q, true, nil)", key, got, ok, err, want)
 			}
 		}
 	}
@@ -291,7 +297,10 @@ func TestDBFlushAndMultiSSTableReads(t *testing.T) {
 
 	for i := 0; i < total; i++ {
 		k := fmt.Sprintf("k_%04d", i)
-		got, ok := db2.Get(k)
+		got, ok, err := db2.Get(k)
+		if err != nil {
+			t.Fatalf("key %s Get error: %v", k, err)
+		}
 		if i%10 == 0 {
 			if ok {
 				t.Fatalf("key %s should be deleted, got %q", k, got)
@@ -337,8 +346,8 @@ func TestDBTombstoneShadowsOlderSSTables(t *testing.T) {
 	if len(db.sstables) != 3 {
 		t.Fatalf("expected 3 SSTables, got %d", len(db.sstables))
 	}
-	if val, ok := db.Get("target"); ok {
-		t.Fatalf("expected tombstone in newest SSTable to hide older values, got %q", val)
+	if val, ok, err := db.Get("target"); err != nil || ok {
+		t.Fatalf("expected tombstone in newest SSTable to hide older values, got (%q, %v, %v)", val, ok, err)
 	}
 	_ = db.Close()
 
@@ -349,14 +358,14 @@ func TestDBTombstoneShadowsOlderSSTables(t *testing.T) {
 	}
 	defer db2.Close()
 
-	if val, ok := db2.Get("target"); ok {
-		t.Fatalf("expected target deleted after reopen, got %q", val)
+	if val, ok, err := db2.Get("target"); err != nil || ok {
+		t.Fatalf("expected target deleted after reopen, got (%q, %v, %v)", val, ok, err)
 	}
 	if err := db2.Put("target", "v3"); err != nil {
 		t.Fatal(err)
 	}
-	if val, ok := db2.Get("target"); !ok || val != "v3" {
-		t.Fatalf("expected target=v3 after reinsert, got (%q, %v)", val, ok)
+	if val, ok, err := db2.Get("target"); err != nil || !ok || val != "v3" {
+		t.Fatalf("expected target=v3 after reinsert, got (%q, %v, %v)", val, ok, err)
 	}
 }
 
@@ -411,7 +420,10 @@ func TestDBRandomizedOracleWithFlushes(t *testing.T) {
 			}
 			delete(oracle, key)
 		default:
-			got, ok := db.Get(key)
+			got, ok, err := db.Get(key)
+			if err != nil {
+				t.Fatalf("step %d Get(%s) failed: %v", step, key, err)
+			}
 			want, exists := oracle[key]
 			if ok != exists || got != want {
 				t.Fatalf("step %d Get(%s): got (%q, %v), want (%q, %v)", step, key, got, ok, want, exists)
@@ -437,7 +449,10 @@ func TestDBRandomizedOracleWithFlushes(t *testing.T) {
 	// Verify every key in keySpace matches oracle
 	for i := 0; i < keySpace; i++ {
 		key := fmt.Sprintf("key_%03d", i)
-		got, ok := db.Get(key)
+		got, ok, err := db.Get(key)
+		if err != nil {
+			t.Fatalf("final check %s Get failed: %v", key, err)
+		}
 		want, exists := oracle[key]
 		if ok != exists || got != want {
 			t.Fatalf("final check %s: got (%q, %v), want (%q, %v)", key, got, ok, want, exists)
@@ -480,7 +495,10 @@ func TestDBConcurrentReadsAndFlushes(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 			for i := 0; i < opsPerWriter*2; i++ {
-				db.Get(fmt.Sprintf("cw_%d_%02d", id%writers, i%opsPerWriter))
+				if _, _, err := db.Get(fmt.Sprintf("cw_%d_%02d", id%writers, i%opsPerWriter)); err != nil {
+					errCh <- err
+					return
+				}
 			}
 		}(r)
 	}
@@ -489,7 +507,7 @@ func TestDBConcurrentReadsAndFlushes(t *testing.T) {
 	close(errCh)
 
 	for err := range errCh {
-		t.Fatalf("concurrent write/flush error: %v", err)
+		t.Fatalf("concurrent write/flush/read error: %v", err)
 	}
 	if len(db.sstables) == 0 {
 		t.Fatalf("expected concurrent writes to trigger SSTable flushes")
@@ -499,8 +517,8 @@ func TestDBConcurrentReadsAndFlushes(t *testing.T) {
 		for i := 0; i < opsPerWriter; i++ {
 			k := fmt.Sprintf("cw_%d_%02d", w, i)
 			want := fmt.Sprintf("val_%d_%02d", w, i)
-			if got, ok := db.Get(k); !ok || got != want {
-				t.Fatalf("key %s: got (%q, %v), want (%q, true)", k, got, ok, want)
+			if got, ok, err := db.Get(k); err != nil || !ok || got != want {
+				t.Fatalf("key %s: got (%q, %v, %v), want (%q, true, nil)", k, got, ok, err, want)
 			}
 		}
 	}
@@ -525,7 +543,62 @@ func TestDBDisableSyncPersistsAcrossReopen(t *testing.T) {
 	}
 	defer db2.Close()
 
-	if v, ok := db2.Get("fast"); !ok || v != "val" {
-		t.Fatalf("expected fast=val after reopen, got (%q, %v)", v, ok)
+	if v, ok, err := db2.Get("fast"); err != nil || !ok || v != "val" {
+		t.Fatalf("expected fast=val after reopen, got (%q, %v, %v)", v, ok, err)
+	}
+}
+
+func TestDBGetSurfacesSSTableError(t *testing.T) {
+	dir := t.TempDir()
+	db, err := OpenDBWithOptions(dir, Options{CompactionThreshold: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Older SSTable holds the stale value.
+	if err := db.Put("target", "stale_old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Newer SSTable holds the updated value.
+	if err := db.Put("target", "fresh_new"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt the entry length header inside the newer SSTable's data section while keeping
+	// its Bloom filter, sparse index, and footer intact so OpenDB succeeds.
+	newerPath := filepath.Join(dir, "sst_000002.sst")
+	raw, err := os.ReadFile(newerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 8; i++ {
+		raw[i] = 0xFF
+	}
+	if err := os.WriteFile(newerPath, raw, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	db2, err := OpenDBWithOptions(dir, Options{CompactionThreshold: -1})
+	if err != nil {
+		t.Fatalf("reopen failed: %v", err)
+	}
+	defer db2.Close()
+
+	val, ok, err := db2.Get("target")
+	if err == nil {
+		t.Fatalf("expected Get to return error on corrupt newer SSTable, got (%q, %v, nil)", val, ok)
+	}
+	if ok || val != "" {
+		t.Fatalf("expected empty/false on error, never stale old value; got (%q, %v)", val, ok)
 	}
 }

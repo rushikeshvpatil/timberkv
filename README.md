@@ -55,7 +55,9 @@ func main() {
 	defer db.Close()
 
 	_ = db.Put("user:1", "alice")
-	if val, ok := db.Get("user:1"); ok {
+	if val, ok, err := db.Get("user:1"); err != nil {
+		panic(err)
+	} else if ok {
 		fmt.Println("got:", val)
 	}
 	_ = db.Delete("user:1")

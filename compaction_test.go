@@ -97,13 +97,13 @@ func TestCompactionMergesRemovesDuplicatesAndDropsTombstones(t *testing.T) {
 	defer db2.Close()
 
 	for _, dead := range []string{"a", "c"} {
-		if v, ok := db2.Get(dead); ok {
-			t.Fatalf("deleted key %q resurrected as %q after reopen", dead, v)
+		if v, ok, err := db2.Get(dead); err != nil || ok {
+			t.Fatalf("deleted key %q resurrected or errored: (%q, %v, %v)", dead, v, ok, err)
 		}
 	}
 	for k, want := range wantEntries {
-		if got, ok := db2.Get(k); !ok || got != want {
-			t.Fatalf("key %q: got (%q, %v), want (%q, true)", k, got, ok, want)
+		if got, ok, err := db2.Get(k); err != nil || !ok || got != want {
+			t.Fatalf("key %q: got (%q, %v, %v), want (%q, true, nil)", k, got, ok, err, want)
 		}
 	}
 }
@@ -146,8 +146,8 @@ func TestCompactionAllTombstonesProducesZeroSSTables(t *testing.T) {
 	defer db2.Close()
 
 	for i := 0; i < 20; i++ {
-		if v, ok := db2.Get(fmt.Sprintf("k_%02d", i)); ok {
-			t.Fatalf("key k_%02d resurrected as %q", i, v)
+		if v, ok, err := db2.Get(fmt.Sprintf("k_%02d", i)); err != nil || ok {
+			t.Fatalf("key k_%02d resurrected or errored: (%q, %v, %v)", i, v, ok, err)
 		}
 	}
 }
@@ -198,8 +198,8 @@ func TestAutoCompactionTriggeredByThreshold(t *testing.T) {
 	for i := 90; i < 120; i++ {
 		k := fmt.Sprintf("k_%03d", i%30)
 		want := fmt.Sprintf("val_%03d", i)
-		if got, ok := db2.Get(k); !ok || got != want {
-			t.Fatalf("key %s: got (%q, %v), want (%q, true)", k, got, ok, want)
+		if got, ok, err := db2.Get(k); err != nil || !ok || got != want {
+			t.Fatalf("key %s: got (%q, %v, %v), want (%q, true, nil)", k, got, ok, err, want)
 		}
 	}
 }
@@ -230,8 +230,8 @@ func TestCompactionRecoveryFromCrashMarker(t *testing.T) {
 		if _, err := os.Stat(aborted); !os.IsNotExist(err) {
 			t.Fatalf("expected leftover .compact file to be cleaned up")
 		}
-		if v, ok := db2.Get("x"); !ok || v != "old" {
-			t.Fatalf("expected x=old intact, got (%q, %v)", v, ok)
+		if v, ok, err := db2.Get("x"); err != nil || !ok || v != "old" {
+			t.Fatalf("expected x=old intact, got (%q, %v, %v)", v, ok, err)
 		}
 	})
 
@@ -273,11 +273,11 @@ func TestCompactionRecoveryFromCrashMarker(t *testing.T) {
 		if _, err := os.Stat(commitPath); !os.IsNotExist(err) {
 			t.Fatalf("expected compact.commit to be removed after recovery")
 		}
-		if v, ok := db.Get("dead"); ok {
-			t.Fatalf("deleted key resurrected as %q", v)
+		if v, ok, err := db.Get("dead"); err != nil || ok {
+			t.Fatalf("deleted key resurrected or errored: (%q, %v, %v)", v, ok, err)
 		}
-		if v, ok := db.Get("keep"); !ok || v != "2" {
-			t.Fatalf("keep mismatch: (%q, %v)", v, ok)
+		if v, ok, err := db.Get("keep"); err != nil || !ok || v != "2" {
+			t.Fatalf("keep mismatch: (%q, %v, %v)", v, ok, err)
 		}
 	})
 
@@ -300,8 +300,8 @@ func TestCompactionRecoveryFromCrashMarker(t *testing.T) {
 		}
 		defer db.Close()
 
-		if v, ok := db.Get("keep"); !ok || v != "final" {
-			t.Fatalf("expected keep=final preserved, got (%q, %v)", v, ok)
+		if v, ok, err := db.Get("keep"); err != nil || !ok || v != "final" {
+			t.Fatalf("expected keep=final preserved, got (%q, %v, %v)", v, ok, err)
 		}
 	})
 }
@@ -364,7 +364,10 @@ func TestCompactionConcurrentReadsWritesFlushes(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 			for i := 0; i < 200; i++ {
-				db.Get(fmt.Sprintf("key_%03d", (id+i)%keySpace))
+				if _, _, err := db.Get(fmt.Sprintf("key_%03d", (id+i)%keySpace)); err != nil {
+					errCh <- err
+					return
+				}
 			}
 		}(r)
 	}
@@ -392,7 +395,10 @@ func TestCompactionConcurrentReadsWritesFlushes(t *testing.T) {
 
 	for i := 0; i < keySpace; i++ {
 		k := fmt.Sprintf("key_%03d", i)
-		got, ok := db2.Get(k)
+		got, ok, err := db2.Get(k)
+		if err != nil {
+			t.Fatalf("key %s Get error: %v", k, err)
+		}
 		want, exists := oracle[k]
 		if ok != exists || got != want {
 			t.Fatalf("key %s: got (%q, %v), want (%q, %v)", k, got, ok, want, exists)

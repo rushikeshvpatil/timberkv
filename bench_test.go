@@ -65,8 +65,8 @@ func BenchmarkDBGetMemtable(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, ok := db.Get(keys[i%count]); !ok {
-			b.Fatalf("missing key %s", keys[i%count])
+		if _, ok, err := db.Get(keys[i%count]); err != nil || !ok {
+			b.Fatalf("missing key %s (ok=%v, err=%v)", keys[i%count], ok, err)
 		}
 	}
 	b.StopTimer()
@@ -98,8 +98,8 @@ func BenchmarkDBGetSSTableHit(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, ok := db.Get(keys[i%count]); !ok {
-			b.Fatalf("missing key %s", keys[i%count])
+		if _, ok, err := db.Get(keys[i%count]); err != nil || !ok {
+			b.Fatalf("missing key %s (ok=%v, err=%v)", keys[i%count], ok, err)
 		}
 	}
 	b.StopTimer()
@@ -133,8 +133,8 @@ func BenchmarkDBGetSSTableMiss(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, ok := db.Get(missKeys[i%count]); ok {
-			b.Fatalf("unexpected hit for %s", missKeys[i%count])
+		if _, ok, err := db.Get(missKeys[i%count]); err != nil || ok {
+			b.Fatalf("unexpected hit/error for %s (ok=%v, err=%v)", missKeys[i%count], ok, err)
 		}
 	}
 	b.StopTimer()
